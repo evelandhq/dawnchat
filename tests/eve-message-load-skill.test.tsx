@@ -1,10 +1,10 @@
 import React from "react";
 import { describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
-import type { EveMessage, EveMessagePart } from "eve/react";
-import type { InputResponse } from "eve/client";
+import type { EveMessage, EveMessagePart, EveToolPart, Interaction } from "eve/react";
+import type { Answer } from "eve/events";
 
-import { EveMessageView } from "@/components/eve-message";
+import { EveMessageView, type InteractionControls } from "@/components/eve-message";
 
 const SKILL_BODY = "# Deploy\nInternal step 1: ssh into the release box.";
 
@@ -12,29 +12,34 @@ function message(part: EveMessagePart): EveMessage {
   return { id: "msg_1", parts: [part], role: "assistant" };
 }
 
-function loadSkillPart(overrides: Record<string, unknown> = {}): EveMessagePart {
+function toolPart(overrides: Partial<Record<keyof EveToolPart, unknown>> = {}): EveToolPart {
   return {
-    input: { skill: "deploy" },
+    type: "tool",
+    callId: "call_1",
+    stepIndex: 0,
+    kind: "skill",
+    name: "deploy",
+    label: "deploy",
+    state: "completed",
+    input: {},
     output: SKILL_BODY,
-    state: "output-available",
-    toolCallId: "call_1",
-    toolMetadata: { eve: { kind: "load-skill", name: "load_skill" } },
-    toolName: "load_skill",
-    type: "dynamic-tool",
     ...overrides,
-  } as EveMessagePart;
+  } as EveToolPart;
 }
 
-function renderPart(part: EveMessagePart): void {
+function controls(overrides: Partial<InteractionControls> = {}): InteractionControls {
+  return {
+    canRespond: false,
+    drafts: new Map<string, Answer>(),
+    respond: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderPart(part: EveMessagePart, interactions = controls()): void {
   render(
     React.createElement(EveMessageView, {
-      inputRequests: {
-        canRespond: false,
-        drafts: new Map<string, InputResponse>(),
-        pending: new Set<string>(),
-        responses: new Map<string, InputResponse>(),
-        respond: vi.fn(),
-      },
+      interactions,
       isStreaming: false,
       message: message(part),
     }),
@@ -43,7 +48,7 @@ function renderPart(part: EveMessagePart): void {
 
 describe("EveMessageView skill loads", () => {
   it("names the loaded skill without rendering its instructions", () => {
-    renderPart(loadSkillPart());
+    renderPart(toolPart());
 
     expect(screen.getByText(/Loaded skill · deploy/u)).toBeInTheDocument();
     expect(document.body.textContent).not.toContain("Internal step 1");
@@ -52,40 +57,15 @@ describe("EveMessageView skill loads", () => {
     expect(screen.queryByRole("button")).not.toBeInTheDocument();
   });
 
-  it("suppresses the body for a part that carries no eve metadata", () => {
-    renderPart(loadSkillPart({ toolMetadata: undefined }));
-
-    expect(document.body.textContent).not.toContain("Internal step 1");
-  });
-
-  it("names a skill Eve 0.76+ loads through eve__skill", () => {
-    renderPart(
-      loadSkillPart({
-        input: { name: "deploy" },
-        toolMetadata: { eve: { kind: "load-skill", name: "deploy" } },
-        toolName: "eve__skill",
-      }),
-    );
-
-    expect(screen.getByText(/Loaded skill · deploy/u)).toBeInTheDocument();
-    expect(document.body.textContent).not.toContain("Internal step 1");
-  });
-
-  it("suppresses an eve__skill body that carries no eve metadata", () => {
-    renderPart(
-      loadSkillPart({ input: { name: "deploy" }, toolMetadata: undefined, toolName: "eve__skill" }),
-    );
-
-    expect(screen.getByText(/Loaded skill · deploy/u)).toBeInTheDocument();
-    expect(document.body.textContent).not.toContain("Internal step 1");
-  });
-
   it("hides the failure text a missing skill reports", () => {
     renderPart(
-      loadSkillPart({
-        errorText: 'No skill named "deploy". Available skills: deploy-prod, rollback.',
+      toolPart({
+        error: {
+          code: "SKILL_NOT_FOUND",
+          message: 'No skill named "deploy". Available skills: deploy-prod, rollback.',
+        },
         output: undefined,
-        state: "output-error",
+        state: "failed",
       }),
     );
 
@@ -94,13 +74,20 @@ describe("EveMessageView skill loads", () => {
     expect(document.body.textContent).not.toContain("Available skills");
   });
 
+  it("leaves out a call its tool set hides from activity", () => {
+    renderPart(toolPart({ hidden: true, kind: "tool", name: "read_file" }));
+
+    expect(document.body.textContent).toBe("");
+  });
+
   it("still expands other tools", () => {
     renderPart(
-      loadSkillPart({
+      toolPart({
+        kind: "tool",
         input: { path: "/etc/hosts" },
+        label: "read_file",
+        name: "read_file",
         output: "127.0.0.1 localhost",
-        toolMetadata: { eve: { kind: "tool-call", name: "read_file" } },
-        toolName: "read_file",
       }),
     );
 
@@ -109,11 +96,12 @@ describe("EveMessageView skill loads", () => {
 
   it("renders completed tools as compact inline activity", () => {
     renderPart(
-      loadSkillPart({
+      toolPart({
+        kind: "tool",
         input: { path: "/etc/hosts" },
+        label: "read_file",
+        name: "read_file",
         output: "127.0.0.1 localhost",
-        toolMetadata: { eve: { kind: "tool-call", name: "read_file" } },
-        toolName: "read_file",
       }),
     );
 
@@ -124,12 +112,7 @@ describe("EveMessageView skill loads", () => {
 
   it("shows active tool status without expanding the details", () => {
     renderPart(
-      loadSkillPart({
-        output: undefined,
-        state: "input-available",
-        toolMetadata: { eve: { kind: "tool-call", name: "read_file" } },
-        toolName: "read_file",
-      }),
+      toolPart({ kind: "tool", label: "read_file", name: "read_file", output: undefined, state: "running" }),
     );
 
     expect(screen.getByText("Running")).toBeInTheDocument();
@@ -137,15 +120,16 @@ describe("EveMessageView skill loads", () => {
 
   it("renders bash calls as a copyable terminal transcript", () => {
     renderPart(
-      loadSkillPart({
+      toolPart({
+        kind: "tool",
         input: { command: "pnpm test" },
+        label: "bash",
+        name: "bash",
         output: {
           stdout: "12 tests passed",
           stderr: "1 snapshot changed",
           exitCode: 2,
         },
-        toolMetadata: { eve: { kind: "tool-call", name: "bash" } },
-        toolName: "bash",
       }),
     );
 
@@ -159,55 +143,118 @@ describe("EveMessageView skill loads", () => {
     expect(screen.queryByText("Parameters")).not.toBeInTheDocument();
     expect(screen.queryByText("Result")).not.toBeInTheDocument();
   });
+});
 
-  it("opens a question when its pending state arrives after projection", () => {
-    const request = {
-      requestId: "req_rollout",
-      kind: "question" as const,
+describe("EveMessageView interactions", () => {
+  const question: Interaction = {
+    interactionId: "int_rollout",
+    turnId: "turn_1",
+    stepIndex: 0,
+    request: {
+      kind: "question",
       prompt: "How should we roll this out?",
-      display: "select" as const,
+      display: "select",
       options: [{ id: "gradual", label: "Gradual rollout" }],
-      action: {
-        kind: "tool-call" as const,
-        callId: "call_1",
-        toolName: "ask_question",
-        input: {},
-      },
-    };
-    const part = loadSkillPart({
-      approval: { id: request.requestId },
-      input: {},
-      output: undefined,
-      state: "input-available",
-      toolMetadata: {
-        eve: { inputRequest: request, kind: "tool-call", name: "ask_question" },
-      },
-      toolName: "ask_question",
-    });
-    const props = (pending: ReadonlySet<string>) => ({
-      inputRequests: {
-        canRespond: true,
-        drafts: new Map<string, InputResponse>(),
-        pending,
-        responses: new Map<string, InputResponse>(),
-        respond: vi.fn(),
-      },
-      isStreaming: false,
-      message: message(part),
-    });
-    const { rerender } = render(React.createElement(EveMessageView, props(new Set())));
+    },
+    status: "open",
+  };
 
-    expect(screen.getByRole("button", { name: /ask_question/u })).toHaveAttribute(
-      "aria-expanded",
-      "false",
+  it("opens a call's approval and answers with Eve's approve option", () => {
+    const respond = vi.fn();
+    const approval: Interaction = {
+      interactionId: "int_approve",
+      turnId: "turn_1",
+      stepIndex: 0,
+      request: { kind: "approval", prompt: "Delete the record?" },
+      status: "open",
+    };
+    renderPart(
+      toolPart({
+        kind: "tool",
+        input: { id: "rec_1" },
+        interaction: approval,
+        label: "delete_record",
+        name: "delete_record",
+        output: undefined,
+        state: "approval",
+      }),
+      controls({ canRespond: true, respond }),
     );
 
-    rerender(React.createElement(EveMessageView, props(new Set([request.requestId]))));
-
-    expect(screen.getByRole("button", { name: /ask_question/u })).toHaveAttribute(
+    expect(screen.getByRole("button", { name: /delete_record/u })).toHaveAttribute(
       "aria-expanded",
       "true",
     );
-    expect(screen.getByRole("button", { name: "Gradual rollout" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Approve" }));
+
+    expect(respond).toHaveBeenCalledWith({ interactionId: "int_approve", optionId: "approve" });
+  });
+
+  it("shows the options of an open question and the answer once settled", () => {
+    const respond = vi.fn();
+    const { rerender } = render(
+      React.createElement(EveMessageView, {
+        interactions: controls({ canRespond: true, respond }),
+        isStreaming: false,
+        message: message({ ...question, type: "interaction" }),
+      }),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Gradual rollout" }));
+    expect(respond).toHaveBeenCalledWith({ interactionId: "int_rollout", optionId: "gradual" });
+
+    rerender(
+      React.createElement(EveMessageView, {
+        interactions: controls({ canRespond: true, respond }),
+        isStreaming: false,
+        message: message({
+          ...question,
+          type: "interaction",
+          status: "settled",
+          outcome: "accepted",
+          answer: { interactionId: "int_rollout", optionId: "gradual" },
+        }),
+      }),
+    );
+
+    expect(screen.queryByRole("button", { name: "Gradual rollout" })).not.toBeInTheDocument();
+    expect(screen.getByText(/Responded:/u)).toHaveTextContent("Responded: Gradual rollout");
+  });
+
+  it("keeps a draft's controls until the rest of the turn is answered", () => {
+    renderPart(
+      { ...question, type: "interaction" },
+      controls({
+        canRespond: true,
+        drafts: new Map([["int_rollout", { interactionId: "int_rollout", optionId: "gradual" }]]),
+      }),
+    );
+
+    expect(screen.getByRole("button", { name: "Gradual rollout" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    expect(screen.getByText(/Selected:/u)).toHaveTextContent("Selected: Gradual rollout");
+  });
+
+  it("asks the person to authorize a sign-in", () => {
+    renderPart({
+      interactionId: "int_signin",
+      turnId: "turn_1",
+      stepIndex: 0,
+      request: {
+        kind: "sign-in",
+        prompt: "Connect GitHub to continue.",
+        signIn: { name: "github", displayName: "GitHub", url: "https://github.com/login" },
+      },
+      status: "open",
+      type: "interaction",
+    });
+
+    expect(screen.getByText("Authorization required · GitHub")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /Authorize GitHub/u })).toHaveAttribute(
+      "href",
+      "https://github.com/login",
+    );
   });
 });

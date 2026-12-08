@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { UserContent } from "ai";
+import type { SessionStreamEvent } from "eve/client";
+import type { EveMessage } from "eve/react";
 import { CircleAlert } from "lucide-react";
 
 import {
@@ -13,20 +15,15 @@ import { useEvelandIdentity } from "@/components/identity-provider";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import {
-  EMPTY_PENDING_INPUT,
-  type ChatEvent,
-  type PendingInputState,
-} from "@/eve/proxy-contract";
 import { EvelandIdentityError } from "@/identity/client";
 
 type ChatPayload = {
   chat: ChatThreadSummary & {
     evelandProjectId: string | null;
     pendingUserMessage: UserContent | null;
-    pendingInput?: PendingInputState;
   };
-  events: ChatEvent[];
+  events: SessionStreamEvent[];
+  historyMessages: EveMessage[];
 };
 
 export function AuthenticatedChatThread({
@@ -226,7 +223,7 @@ export function AuthenticatedChatThread({
         <ChatThread
           chat={state.data.chat}
           events={state.data.events}
-          pendingInput={state.data.chat.pendingInput ?? EMPTY_PENDING_INPUT}
+          historyMessages={state.data.historyMessages}
           pendingUserMessage={state.data.chat.pendingUserMessage}
           readOnly={!state.available}
           getAccessToken={

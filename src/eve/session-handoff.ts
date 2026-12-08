@@ -5,18 +5,16 @@
  * An Eve session is pinned to the Deployment that created it, and Eveland
  * stops routing to it once its idle TTL passes (410 `session_expired`). The
  * chat itself lives on in Dawn's database, so the browser starts a new Eve
- * session for the same chat. Eve offers no way to seed a session's durable
- * history from outside — `clientContext` is one-turn only — so the earlier
- * conversation rides inside the first user message, as a leading text part
- * fenced by the markers below. The proxy strips that part from the echoed
- * `message.received` before it is persisted or reaches the browser, so the
+ * session for the same chat. Eve's HTTP channel accepts no `history` on a
+ * create, and `clientContext` is one-turn only, so the earlier conversation
+ * rides inside the first user message, as a leading text part fenced by the
+ * markers below. The proxy strips that part from the echoed
+ * `delivery.consumed` before it is persisted or reaches the browser, so the
  * transcript shows only what the user typed while the agent still saw the
  * whole conversation.
  */
 
 import type { UserContent } from "ai";
-
-import type { ChatEvent } from "@/eve/proxy-contract";
 
 export const SESSION_HANDOFF_OPEN = "[dawn:handoff]";
 export const SESSION_HANDOFF_CLOSE = "[/dawn:handoff]";
@@ -26,7 +24,7 @@ export const SESSION_HANDOFF_MAX_CHARS = 12_000;
 /** Newest turns carried over, however short they are. */
 export const SESSION_HANDOFF_MAX_TURNS = 20;
 
-type Exchange = { role: "user" | "assistant"; text: string };
+export type Exchange = { role: "user" | "assistant"; text: string };
 
 /**
  * Builds the handoff block from a chat's stored events, newest turns first
@@ -82,36 +80,40 @@ export function withSessionHandoff(message: UserContent, handoff: string): UserC
 }
 
 /**
- * Removes the handoff from an echoed `message.received`: the leading text
- * part that carries it, and its span in the flattened `message`. Every other
- * event passes through untouched.
+ * Removes the handoff part from an echoed `delivery.consumed` fact. Every
+ * other fact passes through untouched.
  */
-export function stripSessionHandoff<T extends ChatEvent>(event: T): T {
-  if (event.type !== "message.received") return event;
-  const data = event.data as { message?: unknown; parts?: unknown };
-  const message = typeof data.message === "string" ? data.message : undefined;
-  if (message === undefined || !message.includes(SESSION_HANDOFF_OPEN)) return event;
+export function stripSessionHandoff<T>(fact: T): T {
+  if (!fact || typeof fact !== "object") return fact;
+  const candidate = fact as { type?: unknown; data?: unknown };
+  if (candidate.type !== "delivery.consumed") return fact;
+  const data = candidate.data as { parts?: unknown } | undefined;
+  if (!data || !Array.isArray(data.parts) || !data.parts.some(isHandoffPart)) return fact;
+  return { ...fact, data: { ...data, parts: withoutHandoffParts(data.parts) } };
+}
 
-  const parts = Array.isArray(data.parts)
-    ? data.parts.filter(
-        (part) =>
-          !(
-            part &&
-            typeof part === "object" &&
-            (part as { type?: unknown }).type === "text" &&
-            typeof (part as { text?: unknown }).text === "string" &&
-            ((part as { text: string }).text.startsWith(SESSION_HANDOFF_OPEN))
-          ),
-      )
-    : undefined;
-  return {
-    ...event,
-    data: {
-      ...(event.data as Record<string, unknown>),
-      message: stripHandoffText(message),
-      ...(parts !== undefined ? { parts } : {}),
-    },
-  } as T;
+/**
+ * Drops the handoff from text parts, and any part left empty. A part that
+ * carries user text after the handoff keeps that text, in case Eve joined
+ * adjacent text parts.
+ */
+function withoutHandoffParts(parts: readonly unknown[]): unknown[] {
+  return parts.flatMap((part) => {
+    if (!isHandoffPart(part)) return [part];
+    const text = stripHandoffText((part as { text: string }).text);
+    return text.trim() ? [{ ...(part as object), text }] : [];
+  });
+}
+
+/** A `delivery.consumed` part: Eve echoes text parts as `{ kind: "text" }`. */
+function isHandoffPart(part: unknown): boolean {
+  return (
+    part !== null &&
+    typeof part === "object" &&
+    (part as { kind?: unknown }).kind === "text" &&
+    typeof (part as { text?: unknown }).text === "string" &&
+    (part as { text: string }).text.startsWith(SESSION_HANDOFF_OPEN)
+  );
 }
 
 export function stripHandoffText(message: string): string {
@@ -123,14 +125,58 @@ export function stripHandoffText(message: string): string {
   return `${before}${after.replace(/^\s+/, "")}`;
 }
 
-function collectExchanges(events: readonly unknown[]): Exchange[] {
+/**
+ * Reads the text exchanges of stored events or bare stream events, in both
+ * formats: stream version 27 events, and the one-event-per-line rows saved
+ * before it (`message.received` and `message.completed`). Handoff text is
+ * left out.
+ */
+export function collectExchanges(events: readonly unknown[]): Exchange[] {
   const exchanges: Exchange[] = [];
+  const replyParts = new Map<string, string>();
   let lastAssistantTurn: string | undefined;
+  const pushAssistant = (text: string, turnId: string | undefined): void => {
+    // Interim assistant text before a tool call is superseded by the turn's
+    // final message; keep one assistant line per turn.
+    const last = exchanges.at(-1);
+    if (last?.role === "assistant" && turnId !== undefined && turnId === lastAssistantTurn) {
+      last.text = text;
+    } else {
+      exchanges.push({ role: "assistant", text });
+    }
+    lastAssistantTurn = turnId;
+  };
   for (const event of events) {
     const payload = eventPayload(event);
     if (!payload) continue;
     const data = payload.data as Record<string, unknown> | undefined;
     if (!data || typeof data !== "object") continue;
+    if (payload.type === "delivery.consumed") {
+      const text = partsText(data.parts);
+      if (text) exchanges.push({ role: "user", text });
+      lastAssistantTurn = undefined;
+      continue;
+    }
+    if (
+      payload.type === "content.completed" &&
+      data.kind === "text" &&
+      data.phase === "reply" &&
+      typeof data.value === "string"
+    ) {
+      const text = data.value.trim();
+      if (typeof data.partId === "string") replyParts.set(data.partId, text);
+      if (text) pushAssistant(text, payload.turnId);
+      continue;
+    }
+    if (payload.type === "turn.settled" && Array.isArray(data.reply)) {
+      const text = data.reply
+        .map((partId) => (typeof partId === "string" ? replyParts.get(partId) : undefined))
+        .filter((part): part is string => Boolean(part))
+        .join("\n\n");
+      const turnId = payload.turnId ?? (typeof data.turnId === "string" ? data.turnId : undefined);
+      if (text) pushAssistant(text, turnId);
+      continue;
+    }
     if (payload.type === "message.received" && typeof data.message === "string") {
       const text = stripHandoffText(data.message).trim();
       if (text) exchanges.push({ role: "user", text });
@@ -139,28 +185,38 @@ function collectExchanges(events: readonly unknown[]): Exchange[] {
     }
     if (payload.type === "message.completed" && typeof data.message === "string") {
       const text = data.message.trim();
-      if (!text) continue;
-      // Interim assistant text before a tool call is superseded by the turn's
-      // final message; keep one assistant line per turn.
-      const turnId = typeof data.turnId === "string" ? data.turnId : undefined;
-      const last = exchanges.at(-1);
-      if (last?.role === "assistant" && turnId !== undefined && turnId === lastAssistantTurn) {
-        last.text = text;
-      } else {
-        exchanges.push({ role: "assistant", text });
-      }
-      lastAssistantTurn = turnId;
+      if (text) pushAssistant(text, typeof data.turnId === "string" ? data.turnId : undefined);
     }
   }
   return exchanges;
 }
 
-function eventPayload(event: unknown): { type: string; data?: unknown } | null {
+function partsText(parts: unknown): string {
+  if (!Array.isArray(parts)) return "";
+  return withoutHandoffParts(parts)
+    .map((part) =>
+      part && typeof part === "object" && (part as { kind?: unknown }).kind === "text"
+        ? String((part as { text?: unknown }).text ?? "")
+        : "",
+    )
+    .join("")
+    .trim();
+}
+
+function eventPayload(
+  event: unknown,
+): { type: string; data?: unknown; turnId?: string } | null {
   if (!event || typeof event !== "object") return null;
   const candidate = event as { type?: unknown; payload?: unknown };
   // Stored rows wrap the stream event in `payload`; live events are bare.
   const stream =
     candidate.payload && typeof candidate.payload === "object" ? candidate.payload : candidate;
-  const typed = stream as { type?: unknown; data?: unknown };
-  return typeof typed.type === "string" ? { type: typed.type, data: typed.data } : null;
+  const typed = stream as { type?: unknown; data?: unknown; scope?: unknown };
+  if (typeof typed.type !== "string") return null;
+  const scope = typed.scope as { turnId?: unknown } | undefined;
+  return {
+    type: typed.type,
+    data: typed.data,
+    ...(typeof scope?.turnId === "string" ? { turnId: scope.turnId } : {}),
+  };
 }

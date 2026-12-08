@@ -1,4 +1,5 @@
 import type { UserContent } from "ai";
+import type { MessageContent, MessageFilePart, MessagePart } from "eve/client";
 
 export const CHAT_ATTACHMENT_MAX_FILES = 8;
 export const CHAT_ATTACHMENT_MAX_FILE_SIZE = 20 * 1024 * 1024;
@@ -65,12 +66,48 @@ export function deserializePendingUserContent(value: string | null): UserContent
   return value;
 }
 
-export function userContentText(message: UserContent): string {
+export function userContentText(message: UserContent | MessageContent): string {
   if (typeof message === "string") {
     return message;
   }
-  return message
-    .filter((part) => part.type === "text")
-    .map((part) => part.text)
+  return (message as readonly { type: string; text?: string }[])
+    .flatMap((part) => (part.type === "text" && part.text !== undefined ? [part.text] : []))
     .join("");
+}
+
+/**
+ * The message Eve's client sends for stored or composed user content. Files
+ * Dawn composes carry their bytes inline; a part whose data is a provider
+ * reference has nothing Eve could read, so it is left out.
+ */
+export function toMessageContent(message: UserContent): MessageContent {
+  if (typeof message === "string") {
+    return message;
+  }
+  return message.flatMap((part): MessagePart[] => {
+    if (part.type === "text") {
+      return [{ type: "text", text: part.text }];
+    }
+    const data = part.type === "image" ? part.image : part.data;
+    if (!isMessageFileData(data)) {
+      return [];
+    }
+    return [
+      {
+        type: "file",
+        data,
+        filename: part.type === "file" ? part.filename : undefined,
+        mediaType: part.mediaType ?? "image/*",
+      },
+    ];
+  });
+}
+
+function isMessageFileData(data: unknown): data is MessageFilePart["data"] {
+  return (
+    typeof data === "string" ||
+    data instanceof URL ||
+    data instanceof Uint8Array ||
+    data instanceof ArrayBuffer
+  );
 }

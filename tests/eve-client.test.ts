@@ -6,9 +6,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import { checkEveAgent, createEveClientForConnection } from "@/eve/client";
 import {
   startFakeEveServer,
-  SUPPORTED_EVE_GENERATIONS,
   type FakeEveServer,
 } from "@/eve/fake-eve-server.test-helper";
+import { completedTurn, sessionStarted } from "@/eve/fake-eve-stream.test-helper";
 
 function connection(
   baseUrl: string,
@@ -71,40 +71,30 @@ describe("Eve client connector", () => {
     return server;
   }
 
-  it.each(SUPPORTED_EVE_GENERATIONS)(
-    "correlates replies and cancellation across stale cursors on Eve %s",
-    async (generation) => {
-      const streamEvents = ["earlier", "accepted"].flatMap((deliveryId, index) => [
-        { type: "turn.started", data: { turnId: deliveryId, sequence: index * 3 },
-          meta: { id: `${deliveryId}_start`, at: "2026-09-10T00:00:00Z", deliveryIds: [deliveryId] } },
-        { type: "message.completed", data: { turnId: deliveryId, sequence: index * 3 + 1,
-          stepIndex: 0, finishReason: "stop", message: deliveryId },
-          meta: { id: `${deliveryId}_message`, at: "2026-09-10T00:00:00Z", deliveryIds: [deliveryId] } },
-        { type: "session.waiting", data: { wait: "next-user-message" },
-          meta: { id: `${deliveryId}_wait`, at: "2026-09-10T00:00:00Z", deliveryIds: [deliveryId] } },
-      ]);
-      const server = await fakeServer({ generation, deliveryId: "accepted", streamEvents });
-      const client = createEveClientForConnection(connection(server.baseUrl));
-      const session = client.sessions.attach("ses_1", { streamIndex: 0 });
-      const response = await session.send("next", { turnPolicy: "queue" });
-      const iterator = response[Symbol.asyncIterator]();
-      expect((await iterator.next()).value).toMatchObject({
-        type: "turn.started", data: { turnId: "accepted" },
-      });
-      await response.cancel();
-      expect(server.requests.at(-1)).toMatchObject({
-        path: "/eve/v1/session/ses_1/cancel", body: { turnId: "accepted" },
-      });
-      while (!(await iterator.next()).done) { /* drain through this delivery's boundary */ }
-      expect(session.state.streamIndex).toBe(6);
+  it("reads the reply of the delivery Eve accepted from a version 27 stream", async () => {
+    const server = await fakeServer({
+      deliveryId: "accepted",
+      streamLines: [
+        sessionStarted(),
+        ...completedTurn("first", "earlier", {
+          turnId: "turn_1",
+          deliveryId: "earlier",
+          runId: "run_1",
+        }),
+        ...completedTurn("next", "accepted", {
+          turnId: "turn_2",
+          deliveryId: "accepted",
+          runId: "run_2",
+        }),
+      ],
+    });
+    const client = createEveClientForConnection(connection(server.baseUrl));
+    const session = client.sessions.attach("ses_1", { streamIndex: 0 });
 
-      const replay = client.sessions.attach("ses_1", { streamIndex: 0 });
-      const result = await (await replay.send("next", { turnPolicy: "queue" })).result();
-      expect(result.message).toBe("accepted");
-      expect(result.events).toHaveLength(3);
-      expect(replay.state.streamIndex).toBe(6);
-    },
-  );
+    const result = await (await session.send("next", { turnPolicy: "queue" })).result();
+
+    expect(result).toMatchObject({ deliveryId: "accepted", reply: "accepted" });
+  });
 
   it("checks remote Eve health and inspection info", async () => {
     const server = await fakeServer();
@@ -119,39 +109,17 @@ describe("Eve client connector", () => {
     ]);
   });
 
-  it.each([
-    { generation: "0.52.3", streamVersion: "25" },
-    { generation: "0.52.5", streamVersion: "25" },
-  ] as const)(
-    "models Eve $generation with stream version $streamVersion",
-    async ({ generation, streamVersion }) => {
-      const server = await fakeServer({ generation });
+  it("serves stored lines from the requested start index", async () => {
+    const server = await fakeServer();
 
-      const response = await fetch(`${server.baseUrl}/eve/v1/session/ses_1/stream`);
+    const response = await fetch(
+      `${server.baseUrl}/eve/v1/session/ses_1/stream?startIndex=2&includeTailIndex=1`,
+    );
 
-      expect(response.headers.get("x-eve-stream-version")).toBe(streamVersion);
-      const events = (await response.text())
-        .trim()
-        .split("\n")
-        .map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown> });
-      const append = events.find((event) => event.type === "message.appended");
-      expect(append?.data).toEqual(expect.objectContaining({ messageDelta: "Hello" }));
-      expect(append?.data).not.toHaveProperty("messageSoFar");
-    },
-  );
-
-  it("rejects fake Eve generations outside the supported window", async () => {
-    let server: FakeEveServer | undefined;
-    let error: unknown;
-
-    try {
-      server = await startFakeEveServer({ generation: "0.42" as never });
-    } catch (caught) {
-      error = caught;
-    }
-
-    await server?.close();
-    expect(error).toEqual(new Error("Unsupported fake Eve generation: 0.42"));
+    expect(response.headers.get("x-eve-stream-version")).toBe("27");
+    expect(response.headers.get("x-eve-stream-tail-index")).toBe("4");
+    const lines = (await response.text()).trim().split("\n");
+    expect(lines).toHaveLength(3);
   });
 
   it("reports unreachable health for an unreachable agent", async () => {

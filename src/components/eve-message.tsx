@@ -1,14 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { signInEnding, type Interaction } from "eve/react";
 import type {
-  EveAuthorizationPart,
-  EveDynamicToolPart,
+  EveInteractionPart,
   EveMessage,
-  EveMessageInputRequest,
   EveMessagePart,
+  EveToolPart,
 } from "eve/react";
-import type { InputResponse } from "eve/client";
+import { APPROVE_OPTION_ID, DENY_OPTION_ID, type Answer } from "eve/events";
 import {
   ArrowRightIcon,
   ArrowUpIcon,
@@ -32,7 +32,6 @@ import {
   ConfirmationActions,
   ConfirmationRequest,
   ConfirmationTitle,
-  type ConfirmationProps,
 } from "@/components/ai-elements/confirmation";
 import { Message, MessageContent, MessageResponse } from "@/components/ai-elements/message";
 import { Reasoning, ReasoningContent, ReasoningTrigger } from "@/components/ai-elements/reasoning";
@@ -57,32 +56,27 @@ import {
 import { cn } from "@/lib/utils";
 
 type EveFilePart = Extract<EveMessagePart, { type: "file" }>;
+type InteractionOption = NonNullable<Interaction["request"]["options"]>[number];
 
-/** The input requests Eve is parked on, and the answers collected for them so far. */
-export type InputRequestBatch = {
-  /** False while the thread cannot send at all: read-only, busy, or completed. */
+/** What the thread lets a person do about the interactions a turn opened. */
+export type InteractionControls = {
+  /** False while the thread cannot send at all: read-only or completed. */
   canRespond: boolean;
-  /** Answers held back until every request in the batch has one, by request ID. */
-  drafts: ReadonlyMap<string, InputResponse>;
-  /** Request IDs Eve is waiting on right now. */
-  pending: ReadonlySet<string>;
-  /**
-   * Answers the conversation recorded, by request ID. Eve 0.70+ folds a
-   * `client.input.responded` event into conversation inputs only, not into the
-   * tool part, so a replayed answer is read from here.
-   */
-  responses: ReadonlyMap<string, InputResponse>;
-  respond: (response: InputResponse) => void | Promise<void>;
+  /** Answers held back until every open interaction of their turn has one, by interaction ID. */
+  drafts: ReadonlyMap<string, Answer>;
+  respond: (answer: Answer) => void | Promise<void>;
+  /** The interactions belong to a session that is over: none of them is open any more. */
+  sessionOver?: boolean;
 };
 
 type EveMessageViewProps = {
-  inputRequests: InputRequestBatch;
+  interactions: InteractionControls;
   isStreaming: boolean;
   message: EveMessage;
 };
 
 export function EveMessageView({
-  inputRequests,
+  interactions,
   isStreaming,
   message,
 }: EveMessageViewProps): React.ReactElement {
@@ -99,7 +93,7 @@ export function EveMessageView({
       <MessageContent>
         {message.parts.map((part, index) => (
           <EveMessagePartView
-            inputRequests={inputRequests}
+            interactions={interactions}
             key={partKey(part, index)}
             part={part}
             showCaret={isStreaming && message.role === "assistant" && index === lastTextIndex}
@@ -111,17 +105,15 @@ export function EveMessageView({
 }
 
 function EveMessagePartView({
-  inputRequests,
+  interactions,
   part,
   showCaret,
 }: {
-  inputRequests: InputRequestBatch;
+  interactions: InteractionControls;
   part: EveMessagePart;
   showCaret: boolean;
 }): React.ReactNode {
   switch (part.type) {
-    case "step-start":
-      return null;
     case "text":
       return (
         <MessageResponse caret="block" isAnimating={showCaret}>
@@ -137,23 +129,28 @@ function EveMessagePartView({
       );
     case "file":
       return <FilePart part={part} />;
-    case "authorization":
-      return <AuthorizationPart part={part} />;
-    case "dynamic-tool":
-      return <DynamicToolPartView inputRequests={inputRequests} part={part} />;
+    case "interaction":
+      return <InteractionView interaction={part} interactions={interactions} />;
+    case "tool":
+      if (part.hidden) return null;
+      return part.kind === "skill" ? (
+        <SkillPart interactions={interactions} part={part} />
+      ) : (
+        <ToolPartView interactions={interactions} part={part} />
+      );
   }
 }
 
-function DynamicToolPartView({
-  inputRequests,
+function ToolPartView({
+  interactions,
   part,
 }: {
-  inputRequests: InputRequestBatch;
-  part: EveDynamicToolPart;
+  interactions: InteractionControls;
+  part: EveToolPart;
 }): React.ReactElement {
-  const state = displayState(part, inputRequests);
+  const state = toolStatus(part);
   const [open, setOpen] = useState(state === "approval-requested");
-  const isQuestion = part.toolMetadata?.eve?.inputRequest?.kind === "question";
+  const isQuestion = part.interaction?.request.kind === "question";
 
   useEffect(() => {
     if (state === "approval-requested") {
@@ -161,33 +158,31 @@ function DynamicToolPartView({
     }
   }, [state]);
 
-  if (isLoadSkillPart(part)) {
-    return <LoadSkillPart inputRequests={inputRequests} part={part} state={state} />;
-  }
-
   return (
     <Tool onOpenChange={setOpen} open={open}>
       <ToolHeader
         state={state}
-        title={part.toolName}
-        toolName={part.toolName}
+        title={part.label || part.name}
+        toolName={part.name}
         type="dynamic-tool"
       />
       <ToolContent>
-        {part.state === "input-streaming" ? (
-          <ToolInput input={part.input} inputText={part.inputText} />
-        ) : part.toolName === "bash" ? (
+        {part.state === "streaming" ? (
+          <ToolInput input={undefined} inputText={part.inputText} />
+        ) : part.name === "bash" ? (
           <BashToolContent
-            errorText={part.errorText}
+            errorText={part.error?.message}
             input={part.input}
             output={part.output}
           />
         ) : isQuestion ? null : (
           <ToolInput input={part.input} />
         )}
-        <InputRequestPart inputRequests={inputRequests} part={part} state={state} />
-        {part.toolName === "bash" || isQuestion ? null : (
-          <ToolOutput errorText={part.errorText} output={part.output} />
+        {part.interaction ? (
+          <InteractionView interaction={part.interaction} interactions={interactions} />
+        ) : null}
+        {part.name === "bash" || isQuestion ? null : (
+          <ToolOutput errorText={part.error?.message} output={part.output} />
         )}
       </ToolContent>
     </Tool>
@@ -195,83 +190,59 @@ function DynamicToolPartView({
 }
 
 /**
- * The eve metadata classifies framework skill loads; the tool name covers a
- * part whose projection carried no eve metadata.
- */
-function isLoadSkillPart(part: EveDynamicToolPart): boolean {
-  return (
-    part.toolMetadata?.eve?.kind === "load-skill" ||
-    part.toolName === "load_skill" ||
-    part.toolName === "eve__skill"
-  );
-}
-
-/**
  * A skill load renders as a name and a lifecycle badge, with no expandable
- * body: the tool result is the agent's own instruction text, which must never
- * reach the transcript. Eve's own dev TUI and Slack channel present it the
- * same way.
+ * body: the call's output is the agent's own instruction text, which must
+ * never reach the transcript. Eve's own dev TUI and Slack channel present it
+ * the same way.
  */
-function LoadSkillPart({
-  inputRequests,
+function SkillPart({
+  interactions,
   part,
-  state,
 }: {
-  inputRequests: InputRequestBatch;
-  part: EveDynamicToolPart;
-  state: ToolStatus;
+  interactions: InteractionControls;
+  part: EveToolPart;
 }): React.ReactElement {
-  const skill = skillNameFromInput(part.input);
+  const skill = part.name.trim();
 
   return (
     <div className="not-prose w-full">
       <div className="flex items-center gap-2 py-0.5 text-muted-foreground">
         <BookOpenIcon className="size-4 text-muted-foreground" />
         <span className="text-sm">
-          {part.state === "output-available" ? "Loaded" : "Load"} skill
+          {part.state === "completed" ? "Loaded" : "Load"} skill
           {skill ? ` · ${skill}` : ""}
         </span>
-        {getStatusBadge(state)}
+        {getStatusBadge(toolStatus(part))}
       </div>
-      {part.toolMetadata?.eve?.inputRequest ? (
+      {part.interaction ? (
         <div className="pt-2">
-          <InputRequestPart inputRequests={inputRequests} part={part} state={state} />
+          <InteractionView interaction={part.interaction} interactions={interactions} />
         </div>
       ) : null}
     </div>
   );
 }
 
-function skillNameFromInput(input: unknown): string | undefined {
-  if (typeof input !== "object" || input === null) {
-    return undefined;
+/** Maps Eve's call state onto the AI Elements tool status the shared components render. */
+function toolStatus(part: EveToolPart): ToolStatus {
+  switch (part.state) {
+    case "streaming":
+      return "input-streaming";
+    case "approval":
+      return "approval-requested";
+    case "completed":
+      return "output-available";
+    case "failed":
+      return "output-error";
+    case "rejected":
+      return "output-denied";
+    case "cancelled":
+      return "input-dismissed";
+    case "requested":
+    case "running":
+    case "blocked":
+      return "input-available";
   }
-  // Eve 0.76+ loads a skill with `{ name }`; earlier agents sent `{ skill }`.
-  const { name, skill: legacy } = input as { name?: unknown; skill?: unknown };
-  const skill = name ?? legacy;
-  return typeof skill === "string" && skill.trim().length > 0 ? skill.trim() : undefined;
-}
-
-/**
- * Whether the thread can still answer decides the state, not the projection.
- * The store marks a part answered before the turn is posted and never rolls
- * that back, and an input request Eve moved past keeps `approval-requested`
- * forever because Eve records no outcome for one. A part nobody is waiting on
- * that still carries no answer reads as dismissed rather than claiming a
- * response nobody has.
- */
-function displayState(
-  part: EveDynamicToolPart,
-  inputRequests: InputRequestBatch,
-): ToolStatus {
-  const requestId = part.toolMetadata?.eve?.inputRequest?.requestId;
-  if (requestId === undefined) {
-    return part.state;
-  }
-  if (inputRequests.pending.has(requestId)) {
-    return "approval-requested";
-  }
-  return part.state === "approval-requested" ? "input-dismissed" : part.state;
 }
 
 function FilePart({ part }: { part: EveFilePart }): React.ReactElement {
@@ -308,99 +279,113 @@ function FilePart({ part }: { part: EveFilePart }): React.ReactElement {
   );
 }
 
-function InputRequestPart({
-  inputRequests,
-  part,
-  state,
+/**
+ * One interaction a turn opened: a sign-in renders as its connection card,
+ * anything else as a confirmation card with the request's options and, where
+ * it takes text, a reply field.
+ */
+function InteractionView({
+  interaction,
+  interactions,
 }: {
-  inputRequests: InputRequestBatch;
-  part: EveDynamicToolPart;
-  state: ToolStatus;
-}): React.ReactElement | null {
-  const inputRequest = part.toolMetadata?.eve?.inputRequest;
-  if (!inputRequest) {
-    return null;
+  interaction: Interaction;
+  interactions: InteractionControls;
+}): React.ReactElement {
+  if (interaction.request.kind === "sign-in") {
+    return <SignInPart interaction={interaction} sessionOver={interactions.sessionOver ?? false} />;
   }
-
-  const pending = inputRequests.pending.has(inputRequest.requestId);
-  const draft = inputRequests.drafts.get(inputRequest.requestId);
-  // While the thread is still waiting on a request, any projected response is
-  // optimistic: the draft is the answer, and it has not reached Eve yet.
-  const submitted = pending
-    ? undefined
-    : part.toolMetadata?.eve?.inputResponse ??
-      inputRequests.responses.get(inputRequest.requestId);
-  const inputResponse = submitted ?? draft;
-  const selectedOption = inputRequest.options?.find(
-    (option) => option.id === inputResponse?.optionId,
-  );
+  const open = interaction.status === "open";
+  // An open interaction can already hold the answer this thread submitted; it
+  // stays open until Eve settles it.
+  const submitted = interaction.answer;
+  const draft = interactions.drafts.get(interaction.interactionId);
+  const shown = submitted ?? draft;
+  const options = interactionOptions(interaction);
+  const selectedOption = options.find((option) => option.id === shown?.optionId);
 
   return (
-    <Confirmation approval={confirmationApproval(part)} state={state}>
-      <ConfirmationTitle>{inputRequest.prompt}</ConfirmationTitle>
-      {submitted ? null : (
-        // A draft keeps its controls: the rest of the batch may still be
-        // unanswered, and an answer is not final until every request has one.
+    <Confirmation
+      approval={{ id: interaction.interactionId }}
+      state={open && !submitted ? "approval-requested" : "approval-responded"}
+    >
+      <ConfirmationTitle>{interaction.request.prompt}</ConfirmationTitle>
+      {open && !submitted ? (
+        // A draft keeps its controls: the rest of the turn's interactions may
+        // still be unanswered, and an answer is not final until each has one.
         <ConfirmationRequest>
-          <InputRequestControls
-            canRespond={inputRequests.canRespond && pending}
+          <InteractionControlsView
+            canRespond={interactions.canRespond}
             draft={draft}
-            inputRequest={inputRequest}
-            onInputResponse={inputRequests.respond}
+            interaction={interaction}
+            onAnswer={interactions.respond}
+            options={options}
           />
         </ConfirmationRequest>
-      )}
-      {inputResponse ? (
+      ) : null}
+      {shown ? (
         <p className="text-sm font-medium">
           {submitted ? "Responded" : "Selected"}:{" "}
-          {selectedOption?.label ?? inputResponse.text ?? inputResponse.optionId}
+          {selectedOption?.label ?? shown.text ?? shown.optionId}
         </p>
+      ) : !open ? (
+        <p className="text-sm text-muted-foreground">{outcomeLabel(interaction)}</p>
       ) : null}
     </Confirmation>
   );
 }
 
-function confirmationApproval(part: EveDynamicToolPart): ConfirmationProps["approval"] {
-  const approval = part.approval;
-  if (!approval) {
-    return undefined;
-  }
-  if (approval.approved === true) {
-    return { id: approval.id, approved: true, reason: approval.reason };
-  }
-  if (approval.approved === false) {
-    return { id: approval.id, approved: false, reason: approval.reason };
-  }
-  return { id: approval.id };
+/** An approval may carry no options of its own; Eve then expects its fixed approve and deny ids. */
+function interactionOptions(interaction: Interaction): readonly InteractionOption[] {
+  const { request } = interaction;
+  if (request.options?.length) return request.options;
+  if (request.kind !== "approval") return [];
+  return [
+    { id: APPROVE_OPTION_ID, label: "Approve", style: "primary" },
+    { id: DENY_OPTION_ID, label: "Deny", style: "danger" },
+  ];
 }
 
-function InputRequestControls({
+function outcomeLabel(interaction: Interaction): string {
+  switch (interaction.outcome) {
+    case "accepted":
+      return "Answered";
+    case "declined":
+      return "Declined";
+    case "expired":
+      return "Expired";
+    default:
+      return "Dismissed";
+  }
+}
+
+function InteractionControlsView({
   canRespond,
   draft,
-  inputRequest,
-  onInputResponse,
+  interaction,
+  onAnswer,
+  options,
 }: {
   canRespond: boolean;
-  draft: InputResponse | undefined;
-  inputRequest: EveMessageInputRequest;
-  onInputResponse: (response: InputResponse) => void | Promise<void>;
+  draft: Answer | undefined;
+  interaction: Interaction;
+  onAnswer: (answer: Answer) => void | Promise<void>;
+  options: readonly InteractionOption[];
 }): React.ReactElement {
   const [text, setText] = useState(draft?.text ?? "");
+  const { interactionId, request } = interaction;
   const acceptsText =
-    inputRequest.display === "text" ||
-    inputRequest.allowFreeform === true ||
-    (inputRequest.options?.length ?? 0) === 0;
+    request.display === "text" || request.allowFreeform === true || options.length === 0;
 
   const submitText = (): void => {
     const response = text.trim();
     if (!response || !canRespond) {
       return;
     }
-    void onInputResponse({ requestId: inputRequest.requestId, text: response });
+    void onAnswer({ interactionId, text: response });
   };
 
   // Blur is the commit the user actually performs when moving to the next
-  // card: first-time text must land in the drafts or a multi-question batch
+  // card: first-time text must land in the drafts or a multi-question turn
   // never completes, and text edited after its draft landed must re-commit or
   // the field shows one answer while the wire carries another.
   const commitTextOnBlur = (): void => {
@@ -408,14 +393,14 @@ function InputRequestControls({
     if (!canRespond || !response || response === draft?.text) {
       return;
     }
-    void onInputResponse({ requestId: inputRequest.requestId, text: response });
+    void onAnswer({ interactionId, text: response });
   };
 
   return (
     <div className="flex flex-col gap-3 pt-2">
-      {inputRequest.options?.length ? (
+      {options.length ? (
         <ConfirmationActions className="w-full flex-col items-stretch self-stretch">
-          {inputRequest.options.map((option, index) => (
+          {options.map((option, index) => (
             <ConfirmationAction
               aria-label={option.label}
               aria-pressed={draft?.optionId === option.id}
@@ -426,10 +411,7 @@ function InputRequestControls({
               disabled={!canRespond}
               key={option.id}
               onClick={() => {
-                void onInputResponse({
-                  requestId: inputRequest.requestId,
-                  optionId: option.id,
-                });
+                void onAnswer({ interactionId, optionId: option.id });
               }}
               variant={
                 option.style === "danger"
@@ -500,42 +482,63 @@ function InputRequestControls({
   );
 }
 
-function AuthorizationPart({ part }: { part: EveAuthorizationPart }): React.ReactElement {
-  const isAuthorized = part.state === "completed" && part.outcome === "authorized";
-  const isCompleted = part.state === "completed";
-  const Icon = isAuthorized ? CheckCircleIcon : isCompleted ? XCircleIcon : KeyRoundIcon;
-  const instructions = part.authorization?.instructions;
+/** A connection the agent asked the person to authorize; Eve settles it from the provider's callback. */
+function SignInPart({
+  interaction,
+  sessionOver,
+}: {
+  interaction: Interaction;
+  sessionOver: boolean;
+}): React.ReactElement {
+  const signIn = interaction.request.signIn;
+  const displayName = signIn?.displayName ?? signIn?.name ?? "Connection";
+  const open = interaction.status === "open" && !sessionOver;
+  const ending = interaction.outcome ? signInEnding(interaction.outcome) : undefined;
+  const connected = ending === "connected";
+  const Icon = open ? KeyRoundIcon : connected ? CheckCircleIcon : XCircleIcon;
+  const instructions = signIn?.instructions;
+  const ended = `${displayName} authorization ${ending ?? "ended"}`;
+  const title = open
+    ? `Authorization required · ${displayName}`
+    : connected
+      ? `${displayName} connected`
+      : ended;
+  const description = open
+    ? interaction.request.prompt
+    : connected
+      ? `${displayName} connected.`
+      : `${ended}${interaction.reason ? ` (${interaction.reason})` : ""}.`;
 
   return (
     <Alert
       className={cn(
-        isAuthorized
-          ? "border-emerald-500/30 bg-emerald-500/5"
-          : isCompleted
-            ? "border-destructive/30 bg-destructive/5"
-            : "border-blue-500/30 bg-blue-500/5",
+        open
+          ? "border-blue-500/30 bg-blue-500/5"
+          : connected
+            ? "border-emerald-500/30 bg-emerald-500/5"
+            : "border-destructive/30 bg-destructive/5",
       )}
     >
       <Icon className="size-4" />
-      <AlertTitle>{authorizationTitle(part)}</AlertTitle>
+      <AlertTitle>{title}</AlertTitle>
       <AlertDescription className="flex flex-col items-start gap-3">
-        <p>{authorizationDescription(part)}</p>
-        {part.state === "required" && instructions && instructions !== part.description ? (
+        <p>{description}</p>
+        {open && instructions && instructions !== interaction.request.prompt ? (
           <p>{instructions}</p>
         ) : null}
-        {part.state === "required" && part.authorization?.userCode ? (
+        {open && signIn?.userCode ? (
           <div className="flex items-center gap-2">
             <span>Code</span>
             <code className="rounded-md bg-background px-2 py-1 font-mono text-foreground">
-              {part.authorization.userCode}
+              {signIn.userCode}
             </code>
           </div>
         ) : null}
-        {part.state === "required" && part.authorization?.url ? (
+        {open && signIn?.url ? (
           <Button asChild size="sm">
-            <a href={part.authorization.url} rel="noreferrer" target="_blank">
+            <a href={signIn.url} rel="noreferrer" target="_blank">
               <ExternalLinkIcon className="size-3" />
-              Authorize {part.displayName}
+              Authorize {displayName}
             </a>
           </Button>
         ) : null}
@@ -544,37 +547,15 @@ function AuthorizationPart({ part }: { part: EveAuthorizationPart }): React.Reac
   );
 }
 
-function authorizationTitle(part: EveAuthorizationPart): string {
-  if (part.state === "required") {
-    return `Authorization required · ${part.displayName}`;
-  }
-  return part.outcome === "authorized"
-    ? `${part.displayName} connected`
-    : `${part.displayName} authorization ${formatAuthorizationOutcome(part.outcome)}`;
-}
-
-function authorizationDescription(part: EveAuthorizationPart): string {
-  if (part.state === "required") {
-    return part.description;
-  }
-  if (part.outcome === "authorized") {
-    return `${part.displayName} connected.`;
-  }
-  const reason = part.reason ? ` (${part.reason})` : "";
-  return `${part.displayName} authorization ${formatAuthorizationOutcome(part.outcome)}${reason}.`;
-}
-
-function formatAuthorizationOutcome(outcome: NonNullable<EveAuthorizationPart["outcome"]>): string {
-  return outcome === "timed-out" ? "timed out" : outcome;
-}
-
 function partKey(part: EveMessagePart, index: number): string {
   switch (part.type) {
-    case "authorization":
-      return `authorization:${part.turnId}:${part.stepIndex}:${part.name}`;
-    case "dynamic-tool":
-      return part.toolCallId;
+    case "interaction":
+      return `interaction:${part.interactionId}`;
+    case "tool":
+      return `tool:${part.callId}`;
     default:
-      return `${part.type}:${index}`;
+      return part.type === "text" || part.type === "reasoning"
+        ? (part.id ?? `${part.type}:${index}`)
+        : `${part.type}:${index}`;
   }
 }

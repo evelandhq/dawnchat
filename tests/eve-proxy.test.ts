@@ -5,13 +5,12 @@ import { resolveAppBrowserSession } from "@/app-session";
 import { setDbClientForTests } from "@/db/provider";
 import { createRepository } from "@/db/repository";
 import { chats } from "@/db/schema";
-import { Client, defaultMessageReducer, type MessageStreamEvent } from "eve/client";
+import { Client } from "eve/client";
 
 import {
   EXPIRED_SESSION_HISTORY_BODY,
   startFakeEveServer,
   STRANDED_SESSION_BODY,
-  SUPPORTED_EVE_GENERATIONS,
   type FakeEveServer,
 } from "@/eve/fake-eve-server.test-helper";
 import {
@@ -20,6 +19,15 @@ import {
   type CallerTokenVerifier,
 } from "@/identity/server";
 import { createTestDbHandle, type TestDbHandle } from "@/test/db";
+import {
+  completedTurn,
+  modelStarted,
+  replyText,
+  sessionEnded,
+  sessionStarted,
+  textDelta,
+  userMessage,
+} from "@/eve/fake-eve-stream.test-helper";
 import { encryptAuthConfig } from "@/eve/auth";
 
 type RouteContext<TParams extends Record<string, string>> = {
@@ -1101,18 +1109,13 @@ describe("per-chat Eve protocol proxy", () => {
   });
 
   it("logs an error id from a streamed session failure after accepting creation", async () => {
-    const sessionFailure = {
-      type: "session.failed",
-      data: {
-        code: "MODEL_CALL_FAILED",
-        details: { errorId: "err_streamed_session_failure" },
-        message: "Forbidden",
-        sessionId: "ses_1",
-      },
-    } as const;
+    const sessionFailure = sessionEnded("failed", {
+      code: "MODEL_CALL_FAILED",
+      id: "err_streamed_session_failure",
+      message: "Forbidden",
+    });
     const server = await fakeServer({
-      generation: "0.49",
-      streamEvents: [sessionFailure],
+      streamLines: [sessionStarted(), sessionFailure],
     });
     const repository = createRepository(testDb.db);
     const agent = await repository.createAgentConnection({
@@ -1150,10 +1153,14 @@ describe("per-chat Eve protocol proxy", () => {
     );
 
     expect(streamed.status).toBe(200);
-    await expect(streamed.json()).resolves.toEqual(sessionFailure);
+    expect((await streamed.text()).trim().split("\n").map((line) => JSON.parse(line))).toEqual([
+      sessionStarted(),
+      sessionFailure,
+    ]);
     expect(consoleError).toHaveBeenCalledWith("Eve agent session failed", {
       chatId: chat.id,
       sessionId: "ses_1",
+      code: "MODEL_CALL_FAILED",
       errorId: "err_streamed_session_failure",
     });
     expect(JSON.stringify(consoleError.mock.calls)).not.toContain(
@@ -1333,484 +1340,14 @@ describe("per-chat Eve protocol proxy", () => {
     );
   });
 
-  it("forwards a structured v24 stream without exposing its waiting capability", async () => {
-    const streamEvents = [
-      {
-        type: "message.received",
-        data: {
-          message: "Read this\n[file: report.pdf (application/pdf)]",
-          parts: [
-            { type: "text", text: "Read this" },
-            { type: "file", filename: "report.pdf", mediaType: "application/pdf", size: 42 },
-          ],
-          sequence: 1,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "reasoning.appended",
-        data: {
-          reasoningDelta: "Checking",
-          reasoningSoFar: "Checking",
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "actions.requested",
-        data: {
-          actions: [{ kind: "tool-call", callId: "call_1", toolName: "read_report", input: { page: 1 } }],
-          sequence: 3,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "req_1",
-              kind: "tool-approval",
-              prompt: "Allow reading the report?",
-              display: "confirmation",
-              options: [
-                { id: "approve", label: "Allow", style: "primary" },
-                { id: "cancel", label: "Cancel", style: "danger" },
-              ],
-              action: { kind: "tool-call", callId: "call_1", toolName: "read_report", input: { page: 1 } },
-            },
-          ],
-          sequence: 4,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      { type: "session.waiting", data: { wait: "next-user-message" } },
-    ] as const;
-    const server = await fakeServer({ generation: "0.49", streamEvents });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Structured Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Structured turn",
-      ...chatIdentity,
-    });
-    const routes = await loadProxyRoutes();
-
-    await routes.createSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ message: "Read this" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id }) },
-    );
-
-    const stream = () =>
-      routes.streamSession(
-        new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
-          headers: callerHeaders(),
-        }),
-        { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-      );
-    const firstResponse = await stream();
-
-    expect(firstResponse.status).toBe(200);
-    expect(firstResponse.headers.get("content-type")).toContain("application/x-ndjson");
-    expect(firstResponse.headers.get("x-eve-stream-format")).toBe("ndjson");
-    expect(firstResponse.headers.get("x-eve-stream-version")).toBe("25");
-    const forwardedEvents = (await firstResponse.text())
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as unknown);
-    // The parked session is reported to the browser by ID, never by the
-    // channel-local capability that could answer it directly.
-    const browserEvents = streamEvents.map((event) => {
-      if (event.type === "reasoning.appended") {
-        const { reasoningSoFar: _reasoningSoFar, ...data } = event.data;
-        return { ...event, data };
-      }
-      return event.type === "session.waiting"
-        ? { ...event, data: { ...event.data, continuationToken: "ses_1" } }
-        : event;
-    });
-    expect(forwardedEvents).toEqual(browserEvents);
-
-    // Deltas are forwarded but never persisted; the stored stream keeps each
-    // event's true position so a replay still dedupes by (session, index).
-    const persistedEvents = browserEvents.filter(
-      (event) => event.type !== "reasoning.appended",
-    );
-    const stored = await repository.listEvents(chat.id);
-    expect(stored).toHaveLength(persistedEvents.length);
-    expect(stored.map((event) => event.payload)).toEqual(persistedEvents);
-    expect(stored.map((event) => event.eventIndex)).toEqual([1, 2, 3, 4]);
-    expect(stored).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ sessionId: "ses_1", streamIndex: 0, type: "message.received" }),
-        expect.objectContaining({ sessionId: "ses_1", streamIndex: 4, type: "session.waiting" }),
-      ]),
-    );
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      status: "active",
-      sessionState: { sessionId: "ses_1", streamIndex: 5 },
-    });
-
-    const replayResponse = await stream();
-    expect(replayResponse.status).toBe(200);
-    await replayResponse.text();
-    await expect(repository.listEvents(chat.id)).resolves.toHaveLength(persistedEvents.length);
-  });
-
-  it("persists a projection-equivalent stream without its deltas", async () => {
-    const streamEvents = [
-      { type: "message.received", data: { message: "Hi", sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { sequence: 2, stepIndex: 0, turnId: "turn_1" } },
-      ...["He", "Hell", "Hello"].map((messageSoFar, index) => ({
-        type: "message.appended",
-        data: {
-          messageDelta: ["He", "ll", "o"][index],
-          messageSoFar,
-          sequence: 3 + index,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      })),
-      {
-        type: "message.completed",
-        data: { message: "Hello", finishReason: "tool-calls", sequence: 6, stepIndex: 0, turnId: "turn_1" },
-      },
-      {
-        type: "action.input.appended",
-        data: {
-          callId: "call_1",
-          inputTextDelta: '{"city":"Shang',
-          inputTextOffset: 0,
-          sequence: 7,
-          stepIndex: 0,
-          toolName: "weather",
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "action.input.appended",
-        data: {
-          callId: "call_1",
-          inputTextDelta: 'hai"}',
-          inputTextOffset: 14,
-          sequence: 8,
-          stepIndex: 0,
-          toolName: "weather",
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "actions.requested",
-        data: {
-          actions: [
-            {
-              kind: "tool-call",
-              callId: "call_1",
-              toolName: "weather",
-              input: { city: "Shanghai" },
-            },
-          ],
-          sequence: 9,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      { type: "turn.completed", data: { sequence: 10, turnId: "turn_1" } },
-      { type: "session.waiting", data: { wait: "next-user-message" } },
-    ].map((event, index) => ({
-      ...event,
-      meta: { at: "2026-07-14T00:00:00.000Z", id: `evt_${index}` },
-    }));
-    const server = await fakeServer({ generation: "0.49", streamEvents });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Streaming Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Delta persistence",
-      ...chatIdentity,
-    });
-    const routes = await loadProxyRoutes();
-    await routes.createSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ message: "Hi" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id }) },
-    );
-
-    const response = await routes.streamSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
-        headers: callerHeaders(),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-    const forwarded = (await response.text())
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as MessageStreamEvent);
-
-    // The browser still receives every delta for live rendering.
-    expect(forwarded.map((event) => event.type)).toEqual(
-      streamEvents.map((event) => event.type),
-    );
-
-    const stored = await repository.listEvents(chat.id);
-    expect(stored.map((event) => event.type)).toEqual([
-      "message.received",
-      "step.started",
-      "message.completed",
-      "actions.requested",
-      "turn.completed",
-      "session.waiting",
-    ]);
-    // The stored stream projects to what the full stream projects to. Eve
-    // 0.70+ names a message and its text parts after the first event that adds
-    // to them, so dropping deltas renames them; the ids are only render keys.
-    const project = (events: readonly unknown[]) => {
-      const reducer = defaultMessageReducer();
-      let data = reducer.initial();
-      for (const event of events) {
-        data = reducer.reduce(data, event as MessageStreamEvent);
-      }
-      return {
-        ...data,
-        messages: data.messages.map(({ id: _id, ...message }) => ({
-          ...message,
-          parts: message.parts.map((part) => {
-            const { id: _partId, ...rest } = part as { id?: string };
-            return rest;
-          }),
-        })),
-      };
-    };
-    expect(project(stored.map((event) => event.payload))).toEqual(project(forwarded));
-    // Deltas still count toward the cursor: the next stored event carried it.
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      sessionState: { sessionId: "ses_1", streamIndex: streamEvents.length },
-    });
-  });
-
-  it("recovers a cursor left behind by an unfinished delta run", async () => {
-    // The stream dies inside a delta run: nothing after message.received is
-    // persisted, so the stored cursor stays at 1 while Eve's stream is at 3.
-    const streamEvents = [
-      { type: "message.received", data: { message: "Hi", sequence: 1, turnId: "turn_1" } },
-      {
-        type: "message.appended",
-        data: {
-          messageDelta: "Par",
-          messageSoFar: "Par",
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "message.appended",
-        data: {
-          messageDelta: "t",
-          messageSoFar: "Part",
-          sequence: 3,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-    ] as const;
-    // Held open like a live turn: the disconnect below is the browser's, not
-    // the script running out.
+  it("follows the accepted delivery past an earlier turn through the proxy", async () => {
     const server = await fakeServer({
-      generation: "0.49",
-      streamEvents,
-      holdStreamOpen: true,
-    });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Interrupted Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Cursor lag",
-      ...chatIdentity,
-    });
-    const routes = await loadProxyRoutes();
-    await routes.createSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ message: "Hi" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id }) },
-    );
-    const streamLines = async (lineCount: number): Promise<string[]> => {
-      const abort = new AbortController();
-      const response = await routes.streamSession(
-        new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
-          headers: callerHeaders(),
-          signal: abort.signal,
-        }),
-        { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-      );
-      const reader = response.body!.getReader();
-      const decoder = new TextDecoder();
-      let text = "";
-      while ((text.match(/\n/g)?.length ?? 0) < lineCount) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        text += decoder.decode(value, { stream: true });
-      }
-      abort.abort();
-      await reader.cancel().catch(() => undefined);
-      return text.trim().split("\n").slice(0, lineCount);
-    };
-
-    const first = await streamLines(3);
-    expect(first.map((line) => (JSON.parse(line) as MessageStreamEvent).type)).toEqual([
-      "message.received",
-      "message.appended",
-      "message.appended",
-    ]);
-    // Only message.received persisted; the deltas advanced no stored state.
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      sessionState: { sessionId: "ses_1", streamIndex: 1 },
-    });
-    await expect(repository.listEvents(chat.id)).resolves.toHaveLength(1);
-
-    // The reconnect replays the gap from Eve: the browser gets the full run
-    // again, the (session, stream index) key absorbs the row it already has,
-    // and the lagged cursor neither duplicates rows nor rewinds.
-    const replayed = await streamLines(3);
-    expect(replayed.map((line) => (JSON.parse(line) as MessageStreamEvent).type)).toEqual([
-      "message.received",
-      "message.appended",
-      "message.appended",
-    ]);
-    await expect(repository.listEvents(chat.id)).resolves.toHaveLength(1);
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      sessionState: { sessionId: "ses_1", streamIndex: 1 },
-    });
-  });
-
-  it("redacts the supported stream's waiting capability without persisting it", async () => {
-    const streamEvents = [
-      {
-        type: "message.completed",
-        meta: { id: "evt_done", at: "2026-09-10T00:00:00Z", deliveryIds: ["delivery_test"] },
-        data: {
-          message: "Done",
-          finishReason: "stop",
-          sequence: 1,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        meta: { id: "evt_wait", at: "2026-09-10T00:00:00Z", deliveryIds: ["delivery_test"] },
-        data: { wait: "next-user-message", continuationToken: "eve:rotated" },
-      },
-    ] as const;
-    const server = await fakeServer({ generation: "0.52.5", streamEvents });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Waiting Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Rotating token",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, {
-      sessionId: "ses_1",
-      streamIndex: 0,
-    });
-    const routes = await loadProxyRoutes();
-
-    const response = await routes.streamSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
-        headers: callerHeaders(),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-
-    expect(response.status).toBe(200);
-    const forwardedEvents = (await response.text())
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as unknown);
-    expect(forwardedEvents).toEqual([
-      streamEvents[0],
-      {
-        ...streamEvents[1],
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ]);
-    expect((await repository.listEvents(chat.id)).map((event) => event.payload)).toEqual(forwardedEvents);
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      sessionState: {
-        sessionId: "ses_1",
-        streamIndex: 2,
-      },
-    });
-
-    const continued = await routes.continueSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ message: "And again" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-
-    expect(continued.status).toBe(202);
-    expect(server.requests.at(-1)).toMatchObject({
-      path: "/eve/v1/session/ses_1",
-      body: { message: "And again" },
-    });
-  });
-
-  it("follows the accepted delivery across an older waiting boundary through the proxy", async () => {
-    const streamEvents = ["earlier", "accepted"].flatMap((deliveryId, index) => [
-      {
-        type: "message.completed",
-        data: { turnId: deliveryId, stepIndex: 0, sequence: index * 2, finishReason: "stop", message: deliveryId },
-        meta: { id: `${deliveryId}_message`, at: "2026-09-10T00:00:00Z", deliveryIds: [deliveryId] },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "private-capability" },
-        meta: { id: `${deliveryId}_wait`, at: "2026-09-10T00:00:00Z", deliveryIds: [deliveryId] },
-      },
-    ]);
-    const server = await fakeServer({
-      deliveryId: "accepted", streamEvents, respectStreamCursor: true,
+      deliveryId: "accepted",
+      streamLines: [
+        sessionStarted(),
+        ...completedTurn("first", "earlier", { turnId: "turn_1", deliveryId: "earlier", runId: "run_1" }),
+        ...completedTurn("next", "accepted", { turnId: "turn_2", deliveryId: "accepted", runId: "run_2" }),
+      ],
     });
     const repository = createRepository(testDb.db);
     const agent = await repository.createAgentConnection({
@@ -1833,29 +1370,27 @@ describe("per-chat Eve protocol proxy", () => {
         : routes.streamSession(request, context);
     });
     const client = new Client({
-      host: `http://dawn.test/api/chats/${chat.id}/agent`, auth: { bearer: "caller-token" },
+      baseUrl: `http://dawn.test/api/chats/${chat.id}/agent`, auth: { bearer: "caller-token" },
     });
     const session = client.sessions.attach("ses_1", { streamIndex: 0 });
     const result = await (await session.send("next", {
       turnPolicy: "queue", signal: AbortSignal.timeout(3000),
     })).result();
-    expect(result.message).toBe("accepted");
-    expect(session.state.streamIndex).toBe(4);
-    expect(result.events.every((event) => event.meta?.deliveryIds?.includes("accepted"))).toBe(true);
+    expect(result).toMatchObject({ deliveryId: "accepted", reply: "accepted" });
     const stored = await repository.listEvents(chat.id);
-    expect(stored.map((event) => event.streamIndex)).toEqual([0, 1, 2, 3]);
-    expect(stored.map((event) => (event.payload as MessageStreamEvent).meta?.deliveryIds))
-      .toEqual([["earlier"], ["earlier"], ["accepted"], ["accepted"]]);
-    expect(JSON.stringify(stored)).not.toContain("private-capability");
+    expect(stored).toHaveLength(19);
+    expect(new Set(stored.map((event) => `${event.streamIndex}:${event.streamLineIndex}`)).size)
+      .toBe(19);
+    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
+      sessionState: { sessionId: "ses_1", streamIndex: 9 },
+    });
     expect(server.requests.filter((request) => request.method === "POST")).toHaveLength(1);
-    expect(server.requests.filter((request) => request.path.endsWith("/stream")).map((request) => request.query))
-      .toEqual(["?streamControlVersion=1", "?streamControlVersion=1&startIndex=2"]);
   });
 
-  it.each(["0.49", "0.50", "0.51", "0.52.2"] as const)(
-    "reports an already accepted message on an old Eve %s deployment without retrying",
-    async (generation) => {
-      const server = await fakeServer({ generation });
+  it(
+    "reports an already accepted message on a deployment that names no delivery without retrying",
+    async () => {
+      const server = await fakeServer({ deliveryId: null });
       const repository = createRepository(testDb.db);
       const agent = await repository.createAgentConnection({
         name: "Old deployment", baseUrl: server.baseUrl, authType: "none",
@@ -1885,10 +1420,48 @@ describe("per-chat Eve protocol proxy", () => {
     },
   );
 
-  it.each(SUPPORTED_EVE_GENERATIONS)(
-    "addresses an Eve %s follow-up by session id alone",
-    async (generation) => {
-      const server = await fakeServer({ generation });
+  it("reports an accepted create or answer that names no delivery without retrying", async () => {
+    const server = await fakeServer({ deliveryId: null });
+    const repository = createRepository(testDb.db);
+    const agent = await repository.createAgentConnection({
+      name: "Receiptless deployment", baseUrl: server.baseUrl, authType: "none",
+      evelandProjectId: "project_support",
+    });
+    const chat = await repository.createChat({
+      agentConnectionId: agent.id, title: "No receipt", ...chatIdentity,
+      pendingUserMessage: "Do the work",
+    });
+    const routes = await loadProxyRoutes();
+
+    const created = await routes.createSession(new Request(
+      `http://localhost/api/chats/${chat.id}/agent/eve/v1/session`, {
+        method: "POST", headers: callerHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ message: "Do the work" }),
+      }), { params: Promise.resolve({ chatId: chat.id }) });
+    expect(created.status).toBe(409);
+    await expect(created.json()).resolves.toMatchObject({
+      code: "unsupported_eve_version", accepted: true,
+    });
+    // The session the Agent committed stays the chat's.
+    const stored = await repository.getChat(chat.id);
+    expect(stored).toMatchObject({ pendingUserMessage: null, sessionCreateUnconfirmedAt: null });
+    const sessionId = stored?.sessionState?.sessionId;
+    expect(sessionId).toEqual(expect.any(String));
+
+    const answered = await routes.continueSession(new Request(
+      `http://localhost/api/chats/${chat.id}/agent/eve/v1/session/${sessionId}`, {
+        method: "POST", headers: callerHeaders({ "content-type": "application/json" }),
+        body: JSON.stringify({ answers: [{ interactionId: "int_1", optionId: "approve" }] }),
+      }), { params: Promise.resolve({ chatId: chat.id, sessionId: sessionId! }) });
+    expect(answered.status).toBe(409);
+    await expect(answered.json()).resolves.toMatchObject({ accepted: true });
+    expect(server.requests.filter((request) => request.method === "POST")).toHaveLength(2);
+  });
+
+  it(
+    "addresses a follow-up by session id alone",
+    async () => {
+      const server = await fakeServer();
       const repository = createRepository(testDb.db);
       const agent = await repository.createAgentConnection({
         name: "Current Eve",
@@ -1912,10 +1485,7 @@ describe("per-chat Eve protocol proxy", () => {
         new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1`, {
           method: "POST",
           headers: callerHeaders({ "content-type": "application/json" }),
-          body: JSON.stringify({
-            continuationToken: "untrusted-browser-token",
-            message: "Keep going",
-          }),
+          body: JSON.stringify({ message: "Keep going" }),
         }),
         { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
       );
@@ -1932,7 +1502,6 @@ describe("per-chat Eve protocol proxy", () => {
 
   it("retries an Eve message while its session becomes active", async () => {
     const server = await fakeServer({
-      generation: "0.52.5",
       continueSessionNotActiveCount: 3,
     });
     const repository = createRepository(testDb.db);
@@ -1978,7 +1547,6 @@ describe("per-chat Eve protocol proxy", () => {
 
   it("stops retrying an Eve message after three retries", async () => {
     const server = await fakeServer({
-      generation: "0.52.5",
       continueSessionNotActiveCount: 4,
     });
     const repository = createRepository(testDb.db);
@@ -2018,7 +1586,6 @@ describe("per-chat Eve protocol proxy", () => {
 
   it("does not retry HITL answers when an Eve session is inactive", async () => {
     const server = await fakeServer({
-      generation: "0.52.5",
       continueSessionNotActiveCount: 1,
     });
     const repository = createRepository(testDb.db);
@@ -2055,114 +1622,8 @@ describe("per-chat Eve protocol proxy", () => {
     expect(server.requests).toHaveLength(1);
   });
 
-  it("records forwarded HITL answers so a replay can show what was picked", async () => {
-    const server = await fakeServer({ generation: "0.52.5" });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Answering Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Which metric?",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 4 });
-    await repository.appendEvent({
-      chatId: chat.id,
-      sessionId: "ses_1",
-      streamIndex: 0,
-      type: "session.waiting",
-      payload: { type: "session.waiting", data: { wait: "next-user-message" } },
-    });
-    const routes = await loadProxyRoutes();
-    const inputResponses = [{ requestId: "call_metric", optionId: "gmv_payors" }];
-
-    const response = await routes.continueSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ inputResponses }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-
-    expect(response.status).toBe(202);
-    const stored = await repository.listEvents(chat.id);
-    expect(stored.at(-1)).toMatchObject({
-      type: "client.input.responded",
-      payload: { type: "client.input.responded", data: { responses: inputResponses } },
-    });
-  });
-
-  it("stores no response event when the turn never reaches the Agent", async () => {
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Unreachable Eve",
-      // Port 1 refuses, so the turn fails before Eve ever sees the answer.
-      baseUrl: "http://127.0.0.1:1",
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Refused answer",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 4 });
-    const routes = await loadProxyRoutes();
-
-    const response = await routes.continueSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({
-          inputResponses: [{ requestId: "call_metric", optionId: "gmv_payors" }],
-        }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-
-    expect(response.ok).toBe(false);
-    await expect(repository.listEvents(chat.id)).resolves.toEqual([]);
-  });
-
-  it("stores no response event for a turn that only carries a message", async () => {
-    const server = await fakeServer({ generation: "0.52.5" });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Chatting Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Plain turn",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 4 });
-    const routes = await loadProxyRoutes();
-
-    await routes.continueSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ message: "Keep going" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-
-    await expect(repository.listEvents(chat.id)).resolves.toEqual([]);
-  });
-
   it("continues an older chat by session id after its Agent upgrades", async () => {
-    const server = await fakeServer({ generation: "0.52.5" });
+    const server = await fakeServer({});
     const repository = createRepository(testDb.db);
     const agent = await repository.createAgentConnection({
       name: "Current Eve",
@@ -2203,8 +1664,8 @@ describe("per-chat Eve protocol proxy", () => {
     expect(stored?.sessionState).toEqual({ sessionId: "ses_1", streamIndex: 2 });
   });
 
-  it("strips untrusted tokens from HITL responses and rejects another session id", async () => {
-    const server = await fakeServer({ generation: "0.52.5" });
+  it("strips a browser-named operation id from answers and rejects another session id", async () => {
+    const server = await fakeServer({});
     const repository = createRepository(testDb.db);
     const agent = await repository.createAgentConnection({
       name: "Approval Eve",
@@ -2229,9 +1690,8 @@ describe("per-chat Eve protocol proxy", () => {
         method: "POST",
         headers: callerHeaders({ "content-type": "application/json" }),
         body: JSON.stringify({
-          continuationToken: "untrusted-browser-token",
           operationId: "untrusted-browser-operation",
-          inputResponses: [{ requestId: "req_1", optionId: "approve" }],
+          answers: [{ interactionId: "int_1", optionId: "approve" }],
         }),
       }),
       { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
@@ -2239,7 +1699,7 @@ describe("per-chat Eve protocol proxy", () => {
 
     expect(response.status).toBe(202);
     expect(server.requests[0].body).toEqual({
-      inputResponses: [{ requestId: "req_1", optionId: "approve" }],
+      answers: [{ interactionId: "int_1", optionId: "approve" }],
     });
 
     const mismatched = await routes.continueSession(
@@ -2289,10 +1749,11 @@ describe("per-chat Eve protocol proxy", () => {
       { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
     );
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(202);
     await expect(response.json()).resolves.toEqual({
+      ok: true,
       sessionId: "ses_1",
-      status: "accepted",
+      deliveryId: "delivery_cancel",
     });
     expect(server.requests).toHaveLength(1);
     expect(server.requests[0]).toMatchObject({
@@ -2301,759 +1762,6 @@ describe("per-chat Eve protocol proxy", () => {
       body: { turnId: "turn_1" },
     });
     expect(server.requests[0].headers.authorization).toBe("Bearer caller-token");
-  });
-
-  it("opens a park on persist, settles it on acceptance, and survives a replay", async () => {
-    const streamEvents = [
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "req_1",
-              kind: "tool-approval",
-              prompt: "Allow?",
-              display: "confirmation",
-              options: [{ id: "approve", label: "Allow" }],
-              action: { kind: "tool-call", callId: "call_1", toolName: "delete_record", input: {} },
-            },
-          ],
-          sequence: 1,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      { type: "session.waiting", data: { wait: "next-user-message" } },
-    ] as const;
-    const server = await fakeServer({ generation: "0.52.5", streamEvents });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Parked Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Parked",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 0 });
-    const routes = await loadProxyRoutes();
-    const stream = () =>
-      routes.streamSession(
-        new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
-          headers: callerHeaders(),
-        }),
-        { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-      );
-
-    await (await stream()).text();
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      pendingInput: {
-        batches: [
-          {
-            eventIndex: 1,
-            requests: [{ requestId: "req_1", kind: "tool-approval" }],
-            answered: [],
-          },
-        ],
-      },
-    });
-
-    const responded = await routes.continueSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ inputResponses: [{ requestId: "req_1", optionId: "approve" }] }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-    expect(responded.status).toBe(202);
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      pendingInput: { batches: [] },
-    });
-
-    // A client re-attaching from an older cursor replays the event; the
-    // settled batch must not reopen.
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 0 });
-    await (await stream()).text();
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      pendingInput: { batches: [] },
-    });
-  });
-
-  it("settles every terminal outcome carried by supported Eve input.resolved events", async () => {
-    const streamEvents = [
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "req_question",
-              kind: "question",
-              prompt: "Continue?",
-              action: {
-                kind: "tool-call",
-                callId: "call_question",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-            {
-              requestId: "req_approval",
-              kind: "tool-approval",
-              prompt: "Allow?",
-              action: {
-                kind: "tool-call",
-                callId: "call_approval",
-                toolName: "delete_record",
-                input: {},
-              },
-            },
-          ],
-          sequence: 1,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "input.resolved",
-        data: {
-          resolutions: [
-            {
-              kind: "question",
-              outcome: "answered",
-              requestId: "req_question",
-              response: { requestId: "req_question", optionId: "yes" },
-            },
-            {
-              kind: "tool-approval",
-              outcome: "denied",
-              requestId: "req_approval",
-              response: { requestId: "req_approval", optionId: "cancel" },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      { type: "session.waiting", data: { wait: "next-user-message" } },
-    ] as const;
-    const server = await fakeServer({ generation: "0.52.5", streamEvents });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Resolving Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Resolved elsewhere",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, {
-      sessionId: "ses_1",
-      streamIndex: 0,
-    });
-    const routes = await loadProxyRoutes();
-
-    const response = await routes.streamSession(
-      new Request(
-        `http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`,
-        { headers: callerHeaders() },
-      ),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-    await response.text();
-
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      pendingInput: { batches: [] },
-    });
-  });
-
-  it("keeps a required batch open across partial answers and dedupes repeats", async () => {
-    const server = await fakeServer({ generation: "0.52.5" });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Deferred Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Two approvals",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 2 });
-    await repository.updatePendingInput(chat.id, () => ({
-      batches: [
-        {
-          eventIndex: 1,
-          requests: [
-            { requestId: "req_a", kind: "tool-approval" },
-            { requestId: "req_b", kind: "tool-approval" },
-          ],
-          answered: [],
-        },
-      ],
-    }));
-    const routes = await loadProxyRoutes();
-    const respond = (responses: unknown[]) =>
-      routes.continueSession(
-        new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1`, {
-          method: "POST",
-          headers: callerHeaders({ "content-type": "application/json" }),
-          body: JSON.stringify({ inputResponses: responses }),
-        }),
-        { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-      );
-
-    await respond([{ requestId: "req_a", optionId: "approve" }]);
-    await respond([{ requestId: "req_a", optionId: "approve" }]);
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      pendingInput: {
-        batches: [expect.objectContaining({ answered: ["req_a"] })],
-      },
-    });
-
-    await respond([{ requestId: "req_b", optionId: "cancel" }]);
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      pendingInput: { batches: [] },
-    });
-  });
-
-  it("leaves every park open for a message-only turn", async () => {
-    const server = await fakeServer({ generation: "0.52.5" });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Buffering Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Question parked",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 2 });
-    const parked = {
-      batches: [
-        {
-          eventIndex: 1,
-          requests: [{ requestId: "req_q", kind: "question" }],
-          answered: [],
-        },
-      ],
-    };
-    await repository.updatePendingInput(chat.id, () => parked);
-    const routes = await loadProxyRoutes();
-
-    // Eve dismisses its own question batch on a plain message, but a lone open
-    // batch may equally be a subagent-proxied park the message never reaches —
-    // the ledger stays conservative-open.
-    await routes.continueSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ message: "Just decide yourself" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      pendingInput: parked,
-    });
-  });
-
-  it("preserves parks for an unattributed cancel even when Eve accepts it", async () => {
-    const repository = createRepository(testDb.db);
-    const routes = await loadProxyRoutes();
-    const parked = {
-      batches: [
-        {
-          eventIndex: 1,
-          requests: [{ requestId: "req_1", kind: "tool-approval" }],
-          answered: [],
-        },
-      ],
-    };
-    const setUpChat = async (cancelStatus: "accepted" | "no_active_turn") => {
-      const server = await fakeServer({ generation: "0.52.5", cancelStatus });
-      const agent = await repository.createAgentConnection({
-        name: `Cancel ${cancelStatus}`,
-        baseUrl: server.baseUrl,
-        authType: "none",
-        evelandProjectId: "project_support",
-      });
-      await repository.updateAgentHealth(agent.id, { status: "healthy" });
-      const chat = await repository.createChat({
-        agentConnectionId: agent.id,
-        title: `Cancel ${cancelStatus}`,
-        ...chatIdentity,
-      });
-      await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 2 });
-      await repository.updatePendingInput(chat.id, () => parked);
-      return chat;
-    };
-    const cancel = (chatId: string) =>
-      routes.cancelSession(
-        new Request(`http://localhost/api/chats/${chatId}/agent/eve/v1/session/ses_1/cancel`, {
-          method: "POST",
-          headers: callerHeaders({ "content-type": "application/json" }),
-          body: "{}",
-        }),
-        { params: Promise.resolve({ chatId, sessionId: "ses_1" }) },
-      );
-
-    // Between turns, cancel is a no-op on Eve's side; the batch survives there
-    // and must survive here, or every later message is silently deferred.
-    const parkedChat = await setUpChat("no_active_turn");
-    expect((await cancel(parkedChat.id)).status).toBe(200);
-    await expect(repository.getChat(parkedChat.id)).resolves.toMatchObject({
-      pendingInput: parked,
-    });
-
-    // Eve steering can race before its durable turn id is known. An
-    // accepted, unattributed cancel must wait for the stream's turn.cancelled
-    // event to clear the exact turn instead of hiding every unrelated park.
-    const runningChat = await setUpChat("accepted");
-    expect((await cancel(runningChat.id)).status).toBe(200);
-    await expect(repository.getChat(runningChat.id)).resolves.toMatchObject({
-      pendingInput: parked,
-    });
-  });
-
-  it("clears parks when the session reaches a terminal event", async () => {
-    const streamEvents = [
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "req_1",
-              kind: "question",
-              prompt: "Anything else?",
-              action: { kind: "tool-call", callId: "call_1", toolName: "ask_question", input: {} },
-            },
-          ],
-          sequence: 1,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      { type: "session.completed", data: { reason: "done" } },
-    ] as const;
-    const server = await fakeServer({ generation: "0.52.5", streamEvents });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Finishing Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Finishing",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 0 });
-    const routes = await loadProxyRoutes();
-
-    const response = await routes.streamSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
-        headers: callerHeaders(),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-    await response.text();
-
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      status: "completed",
-      pendingInput: { batches: [] },
-    });
-  });
-
-  it("clears only the cancelled turn's parks, so a steered turn spares the rest", async () => {
-    const repository = createRepository(testDb.db);
-    const routes = await loadProxyRoutes();
-    const parkThenCancel = (cancelledTurnId: string) =>
-      [
-        {
-          type: "input.requested",
-          data: {
-            requests: [
-              {
-                requestId: "req_1",
-                kind: "tool-approval",
-                prompt: "Delete the record?",
-                action: {
-                  kind: "tool-call",
-                  callId: "call_1",
-                  toolName: "delete_record",
-                  input: {},
-                },
-              },
-            ],
-            sequence: 1,
-            stepIndex: 0,
-            turnId: "turn_1",
-          },
-        },
-        { type: "turn.cancelled", data: { sequence: 2, turnId: cancelledTurnId } },
-      ] as const;
-
-    const drain = async (cancelledTurnId: string): Promise<string> => {
-      const server = await fakeServer({
-        generation: "0.52.5",
-        streamEvents: parkThenCancel(cancelledTurnId),
-      });
-      const agent = await repository.createAgentConnection({
-        name: `Steering Eve ${cancelledTurnId}`,
-        baseUrl: server.baseUrl,
-        authType: "none",
-        evelandProjectId: "project_support",
-      });
-      await repository.updateAgentHealth(agent.id, { status: "healthy" });
-      const chat = await repository.createChat({
-        agentConnectionId: agent.id,
-        title: `Steered by ${cancelledTurnId}`,
-        ...chatIdentity,
-      });
-      await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 0 });
-      const response = await routes.streamSession(
-        new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
-          headers: callerHeaders(),
-        }),
-        { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-      );
-      // No terminal event ends this stream — a steered session parks and waits
-      // — so read exactly the two scripted events and drop the reader, which
-      // is what a browser navigating away does.
-      await readStreamedEvents(response, 2);
-      return chat.id;
-    };
-
-    // Eve's steer policy cancels the running turn and replaces it, while every
-    // batch an earlier turn parked stays
-    // open and answerable. Clearing those would strand the tool call behind
-    // controls the browser stopped rendering.
-    const steered = await drain("turn_2");
-    await expect(repository.getChat(steered)).resolves.toMatchObject({
-      pendingInput: {
-        batches: [
-          expect.objectContaining({
-            requests: [{ requestId: "req_1", kind: "tool-approval" }],
-            turnId: "turn_1",
-          }),
-        ],
-      },
-    });
-
-    // Cancelling the turn that raised the park does tear it down.
-    const torndown = await drain("turn_1");
-    await expect(repository.getChat(torndown)).resolves.toMatchObject({
-      pendingInput: { batches: [] },
-    });
-  });
-
-  it("scopes an accepted cancel to the turn the caller named", async () => {
-    const repository = createRepository(testDb.db);
-    const routes = await loadProxyRoutes();
-    const parked = {
-      batches: [
-        {
-          eventIndex: 1,
-          requests: [{ requestId: "req_1", kind: "tool-approval" }],
-          answered: [],
-          turnId: "turn_1",
-        },
-      ],
-    };
-    const setUpChat = async (title: string) => {
-      const server = await fakeServer({ generation: "0.52.5", cancelStatus: "accepted" });
-      const agent = await repository.createAgentConnection({
-        name: `Cancel ${title}`,
-        baseUrl: server.baseUrl,
-        authType: "none",
-        evelandProjectId: "project_support",
-      });
-      await repository.updateAgentHealth(agent.id, { status: "healthy" });
-      const chat = await repository.createChat({
-        agentConnectionId: agent.id,
-        title,
-        ...chatIdentity,
-      });
-      await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 2 });
-      await repository.updatePendingInput(chat.id, () => parked);
-      return chat;
-    };
-    const cancel = (chatId: string, body: unknown) =>
-      routes.cancelSession(
-        new Request(`http://localhost/api/chats/${chatId}/agent/eve/v1/session/ses_1/cancel`, {
-          method: "POST",
-          headers: callerHeaders({ "content-type": "application/json" }),
-          body: JSON.stringify(body),
-        }),
-        { params: Promise.resolve({ chatId, sessionId: "ses_1" }) },
-      );
-
-    // Stopping the turn a message is streaming under leaves the approval an
-    // earlier turn parked; the browser stops its stream before it cancels, so
-    // this request is the only record the ledger gets.
-    const other = await setUpChat("Stopped another turn");
-    expect((await cancel(other.id, { turnId: "turn_2" })).status).toBe(200);
-    await expect(repository.getChat(other.id)).resolves.toMatchObject({
-      pendingInput: parked,
-    });
-
-    const own = await setUpChat("Stopped the parked turn");
-    expect((await cancel(own.id, { turnId: "turn_1" })).status).toBe(200);
-    await expect(repository.getChat(own.id)).resolves.toMatchObject({
-      pendingInput: { batches: [] },
-    });
-  });
-
-  it("keeps parks when a turn fails without reaching Eve", async () => {
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Flaky Eve",
-      baseUrl: "http://127.0.0.1:1",
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Flaky",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 2 });
-    const parked = {
-      batches: [
-        {
-          eventIndex: 1,
-          requests: [{ requestId: "req_1", kind: "tool-approval" }],
-          answered: [],
-        },
-      ],
-    };
-    await repository.updatePendingInput(chat.id, () => parked);
-    const routes = await loadProxyRoutes();
-
-    const response = await routes.continueSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ message: "Are you there?" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-
-    // A transient failure marks the chat failed, but Eve's session and its
-    // park are alive; clearing here would hide answerable controls forever.
-    expect(response.ok).toBe(false);
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      status: "failed",
-      pendingInput: parked,
-    });
-  });
-
-  it("clears stale parks when a new session replaces the old one", async () => {
-    const server = await fakeServer({ generation: "0.52.5" });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Replaced Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Replaced",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_dead", streamIndex: 9 });
-    await repository.updateChatStatus(chat.id, "failed");
-    // Eve's own word that the old session ended, which is what makes it
-    // replaceable rather than merely failed.
-    await repository.appendEvent({
-      chatId: chat.id,
-      sessionId: "ses_dead",
-      streamIndex: 9,
-      type: "session.failed",
-      payload: {
-        type: "session.failed",
-        data: { code: "MODEL_CALL_FAILED", message: "Gone", sessionId: "ses_dead" },
-      },
-    });
-    await repository.updatePendingInput(chat.id, () => ({
-      batches: [
-        {
-          eventIndex: 1,
-          requests: [{ requestId: "req_old", kind: "tool-approval" }],
-          answered: [],
-        },
-      ],
-    }));
-    const routes = await loadProxyRoutes();
-
-    const response = await routes.createSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ message: "Start over" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id }) },
-    );
-
-    expect(response.status).toBe(202);
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      sessionState: { sessionId: "ses_1", streamIndex: 0 },
-      pendingInput: { batches: [] },
-    });
-  });
-
-  it("derives a legacy chat's parks from stored events on first read", async () => {
-    const repository = createRepository(testDb.db);
-    const server = await fakeServer({ generation: "0.52.5" });
-    const agent = await repository.createAgentConnection({
-      name: "Legacy Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Legacy",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 2 });
-    await repository.appendEvent({
-      chatId: chat.id,
-      sessionId: "ses_1",
-      streamIndex: 0,
-      type: "input.requested",
-      payload: {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "req_1",
-              kind: "tool-approval",
-              prompt: "Allow?",
-              action: { kind: "tool-call", callId: "call_1", toolName: "delete_record", input: {} },
-            },
-          ],
-        },
-      },
-    });
-    await repository.appendEvent({
-      chatId: chat.id,
-      sessionId: "ses_1",
-      streamIndex: 1,
-      type: "session.waiting",
-      payload: { type: "session.waiting", data: { wait: "next-user-message" } },
-    });
-    // A chat from before the ledger carries no state at all.
-    await testDb.db
-      .update(chats)
-      .set({ pendingInputJson: null })
-      .where(eq(chats.id, chat.id));
-
-    const routeModule = await loadRouteModule(
-      "../src/app/api/chats/[chatId]/pending-input/route.ts",
-    );
-    expect(routeModule, "the pending-input route should exist").not.toBeNull();
-    const get = routeModule!.GET as GetRoute<{ chatId: string }>;
-
-    const response = await get(
-      new Request(`http://localhost/api/chats/${chat.id}/pending-input`, {
-        headers: { authorization: "Bearer app-token" },
-      }),
-      { params: Promise.resolve({ chatId: chat.id }) },
-    );
-
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({
-      pendingInput: {
-        batches: [
-          {
-            eventIndex: 1,
-            requests: [{ requestId: "req_1", kind: "tool-approval" }],
-            answered: [],
-          },
-        ],
-      },
-    });
-    // The derivation is one-shot: the result is written back.
-    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
-      pendingInput: { batches: [expect.objectContaining({ eventIndex: 1 })] },
-    });
-  });
-
-  it("serves the ledger to a Caller Token client", async () => {
-    const server = await fakeServer({ generation: "0.52.5" });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Challenged Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Challenged",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 2 });
-    const parked = {
-      batches: [
-        {
-          eventIndex: 1,
-          requests: [{ requestId: "req_1", kind: "tool-approval" }],
-          answered: [],
-        },
-      ],
-    };
-    await repository.updatePendingInput(chat.id, () => parked);
-
-    const routeModule = await loadRouteModule(
-      "../src/app/api/chats/[chatId]/pending-input/route.ts",
-    );
-    const get = routeModule!.GET as GetRoute<{ chatId: string }>;
-
-    // After an Eveland challenge the thread holds only a Caller Token; the
-    // reconcile reads must work with it or every failure path goes blind.
-    const response = await get(
-      new Request(`http://localhost/api/chats/${chat.id}/pending-input`, {
-        headers: callerHeaders(),
-      }),
-      { params: Promise.resolve({ chatId: chat.id }) },
-    );
-
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({ pendingInput: parked });
-
-    const foreign = await get(
-      new Request(`http://localhost/api/chats/${chat.id}/pending-input`, {
-        headers: callerHeaders({}, "other-caller-token"),
-      }),
-      { params: Promise.resolve({ chatId: chat.id }) },
-    );
-    expect(foreign.status).toBe(404);
   });
 
   it("returns 404 instead of revealing another principal's chat", async () => {
@@ -3215,15 +1923,9 @@ describe("per-chat Eve protocol proxy", () => {
     },
   );
 
-  it("records a session as ended when a live stream's reconnect is refused as stranded", async () => {
+  it("records a session as ended when the client's reconnect is refused as stranded", async () => {
     const server = await fakeServer({
-      streamEvents: [
-        {
-          type: "message.completed",
-          meta: { id: "evt_done", at: "2026-10-16T00:00:00Z" },
-          data: { message: "Working", finishReason: "tool-calls", sequence: 1, stepIndex: 0, turnId: "turn_1" },
-        },
-      ],
+      streamLines: [sessionStarted(), userMessage("Work on it")],
       streamFailure: { status: 409, body: STRANDED_SESSION_BODY, afterResponses: 1 },
     });
     const repository = createRepository(testDb.db);
@@ -3243,6 +1945,57 @@ describe("per-chat Eve protocol proxy", () => {
     const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
     const routes = await loadProxyRoutes();
 
+    const stream = (startIndex: number) =>
+      routes.streamSession(
+        new Request(
+          `http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream?startIndex=${startIndex}`,
+          { headers: callerHeaders() },
+        ),
+        { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
+      );
+
+    const first = await stream(0);
+    expect(first.status).toBe(200);
+    expect((await first.text()).trim().split("\n")).toHaveLength(2);
+    expect((await repository.getChat(chat.id))?.sessionEndedAt).toBeNull();
+
+    const reconnect = await stream(2);
+    expect(reconnect.status).toBe(409);
+    await expect(reconnect.json()).resolves.toMatchObject({ code: "session_stranded" });
+    expect((await repository.getChat(chat.id))?.sessionEndedAt).toBeInstanceOf(Date);
+    expect(consoleError).not.toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ code: "session_stranded", message: expect.anything() }),
+    );
+  });
+
+  it("forwards progress lines and transport records without storing them", async () => {
+    const server = await fakeServer({
+      streamLines: [
+        sessionStarted(),
+        userMessage("Hi"),
+        modelStarted(),
+        textDelta("Hel"),
+        { $eve: "heartbeat" },
+        textDelta("lo"),
+        replyText("Hello"),
+      ],
+    });
+    const repository = createRepository(testDb.db);
+    const agent = await repository.createAgentConnection({
+      name: "Streaming Eve",
+      baseUrl: server.baseUrl,
+      authType: "none",
+      evelandProjectId: "project_support",
+    });
+    const chat = await repository.createChat({
+      agentConnectionId: agent.id,
+      title: "Streaming",
+      ...chatIdentity,
+    });
+    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 0 });
+    const routes = await loadProxyRoutes();
+
     const response = await routes.streamSession(
       new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
         headers: callerHeaders(),
@@ -3250,19 +2003,160 @@ describe("per-chat Eve protocol proxy", () => {
       { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
     );
 
-    // The first stream opened and served its event; the client's reconnect
-    // after it ended met the refusal inside the already-open response.
-    expect(response.status).toBe(200);
-    await expect(response.text()).rejects.toThrow();
-    expect(server.requests.filter((request) => request.path.endsWith("/stream"))).toHaveLength(2);
-    expect((await repository.getChat(chat.id))?.sessionEndedAt).toBeInstanceOf(Date);
-    expect(consoleError).toHaveBeenCalledWith("The Eve session stream failed", {
-      chatId: chat.id,
-      sessionId: "ses_1",
-      status: 409,
-      code: "session_stranded",
+    expect((await response.text()).trim().split("\n")).toHaveLength(7);
+    const stored = await repository.listEvents(chat.id);
+    expect(stored.map((event) => event.type)).toEqual([
+      "session.started",
+      "delivery.admitted",
+      "turn.started",
+      "delivery.consumed",
+      "model.requested",
+      "model.started",
+      "content.completed",
+    ]);
+    // The reply is the sixth stored line: the heartbeat takes no position.
+    expect(stored.at(-1)).toMatchObject({ streamIndex: 5, streamLineIndex: 0 });
+    await expect(repository.getChat(chat.id)).resolves.toMatchObject({
+      sessionState: { sessionId: "ses_1", streamIndex: 6 },
     });
   });
+
+  it("ends quietly when the browser closes an open stream", { timeout: 20_000 }, async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const server = await fakeServer({ holdStreamOpen: true });
+    const repository = createRepository(testDb.db);
+    const agent = await repository.createAgentConnection({
+      name: "Open Eve",
+      baseUrl: server.baseUrl,
+      authType: "none",
+      evelandProjectId: "project_support",
+    });
+    const chat = await repository.createChat({
+      agentConnectionId: agent.id,
+      title: "Closed by the browser",
+      ...chatIdentity,
+    });
+    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 0 });
+    const routes = await loadProxyRoutes();
+    const browser = new AbortController();
+
+    const response = await routes.streamSession(
+      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
+        headers: callerHeaders(),
+        signal: browser.signal,
+      }),
+      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
+    );
+    const reader = response.body!.getReader();
+    await reader.read();
+    browser.abort();
+    const drained = (async () => {
+      for (;;) if ((await reader.read()).done) return "ended";
+    })().catch(() => "errored");
+    await expect(
+      Promise.race([drained, new Promise((resolve) => setTimeout(() => resolve("open"), 5_000))]),
+    ).resolves.toBe("ended");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(JSON.stringify(consoleError.mock.calls)).not.toContain("The Eve session stream failed");
+    expect((await repository.getChat(chat.id))?.sessionEndedAt).toBeNull();
+  });
+
+  it("numbers lines past a position jump and keeps the cursor on an overlapping reconnect", async () => {
+    const server = await fakeServer({
+      streamLines: [
+        sessionStarted(),
+        userMessage("Hi"),
+        { $eve: "position", next: 4 },
+        modelStarted(),
+        replyText("Hello"),
+        textDelta("!"),
+      ],
+    });
+    const repository = createRepository(testDb.db);
+    const agent = await repository.createAgentConnection({
+      name: "Jumping Eve",
+      baseUrl: server.baseUrl,
+      authType: "none",
+      evelandProjectId: "project_support",
+    });
+    const chat = await repository.createChat({
+      agentConnectionId: agent.id,
+      title: "Jumping",
+      ...chatIdentity,
+    });
+    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 0 });
+    const routes = await loadProxyRoutes();
+    const stream = async (startIndex: number) => {
+      const response = await routes.streamSession(
+        new Request(
+          `http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream?startIndex=${startIndex}`,
+          { headers: callerHeaders() },
+        ),
+        { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
+      );
+      return response.text();
+    };
+
+    await stream(0);
+    const positions = async () =>
+      (await repository.listEvents(chat.id)).map((event) => [event.type, event.streamIndex]);
+    const first = await positions();
+    expect(first).toEqual([
+      ["session.started", 0],
+      ["delivery.admitted", 1],
+      ["turn.started", 1],
+      ["delivery.consumed", 1],
+      ["model.requested", 4],
+      ["model.started", 4],
+      ["content.completed", 5],
+    ]);
+    const cursor = (await repository.getChat(chat.id))?.sessionState?.streamIndex;
+    // Past the last commit: a resume replays the trailing progress line, which is never stored.
+    expect(cursor).toBe(6);
+
+    await stream(4);
+    expect(await positions()).toEqual(first);
+    expect((await repository.getChat(chat.id))?.sessionState?.streamIndex).toBe(cursor);
+    expect(
+      server.requests
+        .filter((request) => request.path.endsWith("/stream"))
+        .map((request) => new URLSearchParams(request.query).get("startIndex")),
+    ).toEqual(["0", "4"]);
+  });
+
+  it("answers a stream the Agent never finds with session_expired and ends the session", async () => {
+    const server = await fakeServer({
+      streamFailure: { status: 404, body: { error: "Not found" } },
+    });
+    const repository = createRepository(testDb.db);
+    const agent = await repository.createAgentConnection({
+      name: "Forgetful Eve",
+      baseUrl: server.baseUrl,
+      authType: "none",
+      evelandProjectId: "project_support",
+    });
+    const chat = await repository.createChat({
+      agentConnectionId: agent.id,
+      title: "Vanished",
+      ...chatIdentity,
+    });
+    await repository.updateChatSessionState(chat.id, { sessionId: "ses_1", streamIndex: 0 });
+    const routes = await loadProxyRoutes();
+
+    const response = await routes.streamSession(
+      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
+        headers: callerHeaders(),
+      }),
+      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
+    );
+
+    expect(response.status).toBe(410);
+    await expect(response.json()).resolves.toMatchObject({ code: "session_expired" });
+    // A new session can be unknown for a moment, so a 404 is asked again first.
+    expect(server.requests.filter((request) => request.path.endsWith("/stream"))).toHaveLength(5);
+    expect((await repository.getChat(chat.id))?.sessionEndedAt).toBeInstanceOf(Date);
+  }, 10_000);
 
   it("logs why a session stream could not be opened", async () => {
     const server = await fakeServer({ streamVersion: 99 });
@@ -3290,12 +2184,12 @@ describe("per-chat Eve protocol proxy", () => {
       { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
     );
 
-    expect(response.status).toBe(502);
-    await expect(response.json()).resolves.toEqual({ error: "Unable to reach Eve agent" });
-    expect(consoleError).toHaveBeenCalledWith("Unable to open the Eve session stream", {
+    expect(response.status).toBe(422);
+    await expect(response.json()).resolves.toMatchObject({ code: "unsupported_eve_version" });
+    expect(consoleError).toHaveBeenCalledWith("The Eve agent sent an unsupported session stream", {
       chatId: chat.id,
       sessionId: "ses_1",
-      error: "Unsupported message stream version: 99.",
+      streamVersion: "99",
     });
     // An unreadable stream says nothing about whether the session is over.
     expect((await repository.getChat(chat.id))?.sessionEndedAt).toBeNull();
@@ -3400,88 +2294,10 @@ describe("per-chat Eve protocol proxy", () => {
     expect(question).toEqual({ type: "text", text: "What is my dog called?" });
     await expect(repository.getChat(chat.id)).resolves.toMatchObject({
       status: "active",
-      sessionState: { sessionId: "ses_1", streamIndex: 0, generation: 1 },
+      sessionState: { sessionId: "ses_1", streamIndex: 0 },
     });
     const stored = await repository.getChat(chat.id);
     expect(stored?.sessionEndedAt).toBeNull();
-  });
-
-  it("namespaces a replacement session's turn ids so its turns never collide with the earlier session's", async () => {
-    const server = await fakeServer({
-      streamEvents: [
-        {
-          type: "message.received",
-          data: { message: "again", sequence: 0, turnId: "turn_0" },
-        },
-        {
-          type: "message.completed",
-          data: { message: "Hello", finishReason: "stop", sequence: 1, stepIndex: 0, turnId: "turn_0" },
-        },
-        { type: "session.waiting", data: { wait: "next-user-message" } },
-      ],
-    });
-    const repository = createRepository(testDb.db);
-    const agent = await repository.createAgentConnection({
-      name: "Generational Eve",
-      baseUrl: server.baseUrl,
-      authType: "none",
-      evelandProjectId: "project_support",
-    });
-    await repository.updateAgentHealth(agent.id, { status: "healthy" });
-    const chat = await repository.createChat({
-      agentConnectionId: agent.id,
-      title: "Second generation",
-      ...chatIdentity,
-    });
-    await repository.updateChatSessionState(chat.id, { sessionId: "ses_old", streamIndex: 3 });
-    await repository.markSessionEnded(chat.id, "ses_old");
-    await repository.appendEvent({
-      chatId: chat.id,
-      sessionId: "ses_old",
-      streamIndex: 0,
-      type: "message.received",
-      payload: { type: "message.received", data: { message: "first", sequence: 0, turnId: "turn_0" } },
-    });
-    vi.spyOn(console, "info").mockImplementation(() => undefined);
-    const routes = await loadProxyRoutes();
-    const created = await routes.createSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ message: "again" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id }) },
-    );
-    expect(created.status).toBe(202);
-
-    const streamed = await routes.streamSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/stream`, {
-        headers: callerHeaders(),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-    const lines = (await streamed.text())
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown> });
-    expect(lines.map((line) => line.data.turnId)).toEqual(["g1:turn_0", "g1:turn_0", undefined]);
-    const storedTurns = (await repository.listEvents(chat.id))
-      .filter((event) => event.type === "message.received")
-      .map((event) => (event.payload as { data: { turnId: string } }).data.turnId);
-    expect(storedTurns).toEqual(["turn_0", "g1:turn_0"]);
-
-    // Cancelling names the turn the way the browser saw it; Eve gets its own id.
-    const cancelled = await routes.cancelSession(
-      new Request(`http://localhost/api/chats/${chat.id}/agent/eve/v1/session/ses_1/cancel`, {
-        method: "POST",
-        headers: callerHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ turnId: "g1:turn_0" }),
-      }),
-      { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
-    );
-    expect(cancelled.status).toBe(200);
-    const cancelRequest = server.requests.find((request) => request.path.endsWith("/cancel"));
-    expect(cancelRequest?.body).toEqual({ turnId: "turn_0" });
   });
 
   it("refuses to replace a session that has not ended, and starts plainly when nothing was said", async () => {
@@ -3530,20 +2346,12 @@ describe("per-chat Eve protocol proxy", () => {
   it("strips the conversation handoff from the echoed user message before it is stored or forwarded", async () => {
     const handoff = "[dawn:handoff]\nUser: earlier\nAssistant: reply\n[/dawn:handoff]";
     const server = await fakeServer({
-      streamEvents: [
-        {
-          type: "message.received",
-          data: {
-            message: `${handoff}\n\nWhat is my dog called?`,
-            parts: [
-              { type: "text", text: handoff },
-              { type: "text", text: "What is my dog called?" },
-            ],
-            sequence: 0,
-            turnId: "turn_0",
-          },
-        },
-        { type: "session.waiting", data: { wait: "next-user-message" } },
+      streamLines: [
+        sessionStarted(),
+        userMessage([
+          { kind: "text", text: handoff },
+          { kind: "text", text: "What is my dog called?" },
+        ]),
       ],
     });
     const repository = createRepository(testDb.db);
@@ -3578,14 +2386,19 @@ describe("per-chat Eve protocol proxy", () => {
       { params: Promise.resolve({ chatId: chat.id, sessionId: "ses_1" }) },
     );
     expect(streamed.status).toBe(200);
-    const lines = (await streamed.text()).trim().split("\n").map((line) => JSON.parse(line) as { type: string; data: Record<string, unknown> });
-    const received = lines.find((line) => line.type === "message.received")!;
-    expect(received.data.message).toBe("What is my dog called?");
-    expect(received.data.parts).toEqual([{ type: "text", text: "What is my dog called?" }]);
-    const storedReceived = (await repository.listEvents(chat.id)).find(
-      (event) => event.type === "message.received",
+    const lines = (await streamed.text())
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { facts: { type: string; data: Record<string, unknown> }[] });
+    const consumed = lines
+      .flatMap((line) => line.facts)
+      .find((fact) => fact.type === "delivery.consumed")!;
+    expect(consumed.data.parts).toEqual([{ kind: "text", text: "What is my dog called?" }]);
+    const storedConsumed = (await repository.listEvents(chat.id)).find(
+      (event) => event.type === "delivery.consumed",
     );
-    expect(JSON.stringify(storedReceived?.payload)).not.toContain("[dawn:handoff]");
+    expect(storedConsumed).toBeDefined();
+    expect(JSON.stringify(storedConsumed?.payload)).not.toContain("[dawn:handoff]");
   });
 });
 

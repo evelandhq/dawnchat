@@ -5,6 +5,12 @@ import { POST as POST_CHAT } from "@/app/api/chats/route";
 import { setDbClientForTests } from "@/db/provider";
 import { createRepository } from "@/db/repository";
 import { startFakeEveServer, type FakeEveServer } from "@/eve/fake-eve-server.test-helper";
+import {
+  eventsOfLines,
+  FIXTURE_AT,
+  sessionStarted,
+  userMessage,
+} from "@/eve/fake-eve-stream.test-helper";
 import { createTestDbHandle, type TestDbHandle } from "@/test/db";
 import {
   setCallerTokenVerifierForTests,
@@ -148,26 +154,24 @@ describe("chat bootstrap", () => {
     });
   }
 
-  it("loads raw Eve events with the browser-safe session cursor", async () => {
+  it("loads the live session's stored events with the cursor they cover", async () => {
     const { id: agentId } = await createAgent();
     const response = await createChat(agentId, "Start from the saved draft");
     const body = (await response.json()) as { chat: { id: string } };
     const repository = createRepository(testDb.db);
-    const event = {
-      type: "reasoning.completed",
-      data: {
-        reasoning: "Reviewed the context.",
-        sequence: 1,
-        stepIndex: 0,
-        turnId: "turn_1",
-      },
-    } as const;
-    await repository.appendEvent({
-      chatId: body.chat.id,
-      eventIndex: 4,
-      type: event.type,
-      payload: event,
-    });
+    const events = eventsOfLines([sessionStarted(), userMessage("Start from the saved draft")]);
+    for (const event of events) {
+      await repository.appendEvent({
+        chatId: body.chat.id,
+        sessionId: "ses_private",
+        streamIndex: event.meta.position.line,
+        streamLineIndex: event.meta.position.index,
+        type: event.type,
+        payload: event,
+      });
+    }
+    // The stored cursor may run ahead of the stored events; the store must
+    // re-read whatever they do not cover.
     await repository.updateChatSessionState(body.chat.id, {
       sessionId: "ses_private",
       streamIndex: 5,
@@ -187,10 +191,66 @@ describe("chat bootstrap", () => {
         agentName: "Bootstrap Eve",
         pendingUserMessage: "Start from the saved draft",
       },
-      events: [event],
+      events,
+      historyMessages: [],
     });
-    expect(pageData?.chat.sessionState).toEqual({ sessionId: "ses_private", streamIndex: 5 });
-    expect(pageData).not.toHaveProperty("messages");
+    expect(pageData?.chat.sessionState).toEqual({ sessionId: "ses_private", streamIndex: 2 });
+  });
+
+  it("renders an earlier session stored before stream version 27 as history", async () => {
+    const { id: agentId } = await createAgent();
+    const response = await createChat(agentId, "Hi");
+    const body = (await response.json()) as { chat: { id: string } };
+    const repository = createRepository(testDb.db);
+    const legacy = [
+      { type: "session.started", data: { sessionId: "ses_old" } },
+      { type: "message.received", data: { message: "Hi", sequence: 1, turnId: "turn_1" } },
+      { type: "turn.started", data: { sequence: 2, turnId: "turn_1" } },
+      {
+        type: "message.completed",
+        data: { message: "Hello", finishReason: "stop", sequence: 3, stepIndex: 0, turnId: "turn_1" },
+      },
+      { type: "turn.completed", data: { sequence: 4, turnId: "turn_1" } },
+      { type: "session.waiting", data: { wait: "next-user-message" } },
+    ].map((event, index) => ({ ...event, meta: { at: FIXTURE_AT, id: `evt_${index}` } }));
+    for (const [index, event] of legacy.entries()) {
+      await repository.appendEvent({
+        chatId: body.chat.id,
+        sessionId: "ses_old",
+        streamIndex: index,
+        type: event.type,
+        payload: event,
+      });
+    }
+    await repository.updateChatSessionState(body.chat.id, {
+      sessionId: "ses_new",
+      streamIndex: 3,
+    });
+
+    const responseData = await GET_CHAT(
+      new Request(`http://localhost/api/chats/${body.chat.id}`, {
+        headers: { authorization: "Bearer caller-token" },
+      }),
+      { params: Promise.resolve({ chatId: body.chat.id }) },
+    );
+    const pageData = (await responseData.json()) as {
+      chat: { sessionState: unknown };
+      events: unknown[];
+      historyMessages: { id: string; role: string; parts: { type: string; text?: string }[] }[];
+    };
+
+    expect(pageData.events).toEqual([]);
+    expect(pageData.chat.sessionState).toEqual({ sessionId: "ses_new", streamIndex: 0 });
+    expect(
+      pageData.historyMessages.map((message) => ({
+        role: message.role,
+        text: message.parts.flatMap((part) => (part.type === "text" ? [part.text] : [])).join(""),
+      })),
+    ).toEqual([
+      { role: "user", text: "Hi" },
+      { role: "assistant", text: "Hello" },
+    ]);
+    expect(pageData.historyMessages.every((message) => message.id.startsWith("ses_old:"))).toBe(true);
   });
 });
 

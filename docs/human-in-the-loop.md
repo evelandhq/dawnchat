@@ -1,66 +1,54 @@
 # Human-in-the-loop handling
 
-Eve can park a session on one or more batches of input requests, but it does
-not expose a query for the complete set of batches on which a session is
-currently parked. Dawn therefore maintains a proxy-side pending-input
-ledger in `chats.pending_input_json`.
+Eve 1.x models every request for human input as an **interaction**. Dawn
+derives all open input from the session's own events; it keeps no state of
+its own about it.
 
-## Why the proxy owns the ledger
+## Interaction facts
 
-The per-chat proxy is the only component that observes both sides of the
-protocol:
+| Fact | Meaning |
+| --- | --- |
+| `interaction.opened` | A request opened: an approval, a question, or a sign-in. Its `subject` names the call or turn it is about. |
+| `turn.paused` | The turn waits on the listed interactions. |
+| `interaction.settled` | The request ended: `accepted`, `declined`, `withdrawn`, `interrupted`, `expired`, and so on. An accepted one carries the `response`. |
 
-- `input.requested` events opening a batch;
-- input-response POSTs accepted by Eve;
-- durable `input.resolved` outcomes;
-- turn cancellation and terminal session events; and
-- session replacement.
+Eve's `openInteractions(view)` selector lists the interactions still open.
+Every tab reads the same facts from the same stream, so an answer from another
+tab or channel closes the request everywhere once its `interaction.settled`
+arrives.
 
-The browser cannot reconstruct this state reliably from the transcript alone,
-especially after another tab answers a request or a response succeeds before
-that browser consumes the resulting stream event.
+## Answering
 
-## Ledger rules
+1. The user picks an option or types a text answer. Dawn holds it as a
+   **draft**; drafts stay editable.
+2. Dawn collects the open, unanswered interactions of the same turn,
+   excluding sign-in requests.
+3. Once every one of them has a draft, Dawn sends them together with
+   `respond(answers)`. Eve posts them to the continuation route as
+   `{ answers: [{ interactionId, optionId | text }] }`.
+4. A failed send keeps the drafts, so the user can send again.
 
-- Each persisted `input.requested` opens a batch keyed by its event index and,
-  when available, the turn that raised it.
-- Accepted answers accumulate in that batch. A dismissable question batch is
-  settled by one response; required approval batches remain parked until all
-  required requests have answers.
-- Every request named by `input.resolved` is settled, including answers from
-  another tab or channel.
-- Terminal session events and session replacement clear all open batches.
-- A cancelled turn clears only the batches raised by that turn. A
-  `no_active_turn` response and transient failures clear nothing because the
-  remote park may still exist.
-- More than one batch can be open at once, including independently parked
-  subagent requests.
+A free-text answer commits when its field loses focus, so the user can move to
+the next card without pressing Enter. An approval that carries no options gets
+Eve's standard Approve and Deny options (`APPROVE_OPTION_ID`,
+`DENY_OPTION_ID`).
 
-Chats created before the ledger was introduced derive it once from stored
-stream-version-23 events, using conservative-open rules, and then persist the
-result.
+Sign-in interactions render as authorization cards with the connection's link
+and code. The user completes them outside the chat; Eve settles them.
 
-## Browser behavior
+## Composer
 
-The client seeds its state from the ledger, applies live `input.resolved`
-events, closes its own accepted response optimistically, and refetches the
-ledger after failures or foreign turn boundaries. Accepted local answers are
-also stored as `client.input.responded`, so they remain visible even if that
-tab misses the matching stream event.
-
-The UI collects answers for every still-open request in one question batch and
-sends them together. Drafts remain editable until the batch is submitted. The
-composer stays available while input is pending because unrelated messages can
-run as queued turns without dismissing required requests.
+The composer stays available while interactions are open. A plain message is
+Eve's own way to dismiss an open question, and unrelated messages run as
+queued turns without dismissing required approvals.
 
 ## Known limits
 
-- Two tabs can submit during the short interval before a resolution reaches
-  the second tab. Eve may treat the stale response as a normal user message.
-- A batch whose `input.requested` event has no turn ID cannot be safely cleared
-  by cancellation; it waits for resolution or a terminal session event.
-- Stop must wait until Eve identifies the exact running turn, so it cannot
-  cancel a park before the corresponding `turn.started` is known.
+- Two tabs can submit during the short interval before a settlement reaches
+  the second tab. The second tab's answer then names an interaction that is
+  no longer open.
+- Stop must wait until Eve identifies the running turn, so it cannot cancel a
+  turn before its `turn.started` is known.
 
 The historical root-cause analysis and compatibility audits are preserved in
 [`../.plans/2026-08-10-hitl-root-cause-and-fix.md`](../.plans/2026-08-10-hitl-root-cause-and-fix.md).

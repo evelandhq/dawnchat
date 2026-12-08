@@ -1,8 +1,4 @@
-import {
-  defaultMessageReducer,
-  type ClientSessionState,
-  type MessageStreamEvent,
-} from "eve/client";
+import type { ClientSessionState } from "eve/client";
 import type { UserContent } from "ai";
 
 import {
@@ -10,15 +6,10 @@ import {
   resolveAppBrowserSession,
   type AppBrowserSession,
 } from "@/app-session";
-import { resolveProxyChat } from "@/app/api/chats/eve-proxy";
-import { createRepository, type Chat, type EveEvent, type Repository } from "@/db/repository";
+import { createRepository, type Chat, type EveEvent } from "@/db/repository";
 import { getDbClient } from "@/db/provider";
-import {
-  derivePendingInput,
-  EMPTY_PENDING_INPUT,
-  type PendingInputState,
-} from "@/eve/proxy-contract";
-import { collapseStreamedDeltas } from "@/eve/stream-projection";
+import { chatHistory } from "@/eve/chat-history";
+import { collectExchanges } from "@/eve/session-handoff";
 import {
   deserializePendingUserContent,
   serializePendingUserContent,
@@ -59,22 +50,20 @@ export type ChatResponse = {
    * conflict.
    */
   sessionCreateInProgress: boolean;
-  /** The proxy's pending-input ledger: batches Eve is still parked on. */
-  pendingInput: PendingInputState;
   pendingUserMessage: UserContent | null;
   createdAt: string;
   updatedAt: string;
 };
 
 /**
- * How many trailing text-bearing events a preview projects per chat. A turn
+ * How many trailing text-bearing events a preview reads per chat. A turn
  * spans one event per step, so this covers the last message many times over.
  */
 const CHAT_PREVIEW_EVENT_LIMIT = 32;
 
 export type ChatSummaryResponse = Omit<
   ChatResponse,
-  "pendingUserMessage" | "sessionState" | "pendingInput"
+  "pendingUserMessage" | "sessionState"
 > & {
   agentName: string;
   lastMessage: string | null;
@@ -217,18 +206,21 @@ export async function getChatWithEvents(
     if (!agent) {
       return jsonResponse({ error: "Chat not found" }, { status: 404 });
     }
-    const [pendingInput, liveClaims] = await Promise.all([
-      ensurePendingInput(repository, chat, events),
-      repository.liveSessionCreateClaims([chat.id]),
-    ]);
+    const liveClaims = await repository.liveSessionCreateClaims([chat.id]);
+    const response = chatResponse(chat, liveClaims.has(chat.id));
+    const history = chatHistory(events, response.sessionState?.sessionId ?? null);
     return applyAppBrowserSession(
       jsonResponse({
         chat: {
-          ...chatResponse(chat, liveClaims.has(chat.id)),
-          pendingInput,
+          ...response,
+          sessionState: response.sessionState && {
+            ...response.sessionState,
+            streamIndex: history.streamIndex,
+          },
           agentName: agent.name,
         },
-        events: collapseStreamedDeltas(events).map((event) => event.payload),
+        events: history.events,
+        historyMessages: history.messages,
       }),
       access.session,
     );
@@ -236,53 +228,6 @@ export async function getChatWithEvents(
     if (error instanceof CallerTokenError) return callerTokenErrorResponse(error);
     return jsonResponse({ error: "Internal server error" }, { status: 500 });
   }
-}
-
-/**
- * Serves the current ledger alone; the client refetches it to reconcile.
- * Shares the proxy's chat resolution so a Caller Token — what the thread
- * holds after an Eveland challenge — can read it too.
- */
-export async function getChatPendingInput(
-  request: Request,
-  chatId: string,
-): Promise<Response> {
-  try {
-    const resolved = await resolveProxyChat(request, chatId);
-    if (resolved instanceof Response) {
-      return resolved;
-    }
-    const pendingInput = await ensurePendingInput(resolved.repository, resolved.chat);
-    return jsonResponse({ pendingInput });
-  } catch (error) {
-    if (error instanceof CallerTokenError) return callerTokenErrorResponse(error);
-    return jsonResponse({ error: "Internal server error" }, { status: 500 });
-  }
-}
-
-/**
- * A chat from before the ledger derives its state from stored events once,
- * and the result is written back so every later read is authoritative. The
- * conditional write leaves a concurrently persisted state untouched.
- */
-async function ensurePendingInput(
-  repository: Repository,
-  chat: Chat,
-  events?: EveEvent[],
-): Promise<PendingInputState> {
-  if (chat.pendingInput) {
-    return chat.pendingInput;
-  }
-  const stored = events ?? (await repository.listEvents(chat.id));
-  const derived = derivePendingInput({
-    events: stored,
-    sessionId: chat.sessionState?.sessionId,
-    active: chat.status === "active",
-  });
-  const persisted = await repository.updatePendingInput(chat.id, (current) =>
-    current === null ? derived : null,
-  );
-  return persisted ?? derived;
 }
 
 function chatResponse(chat: Chat, createInProgress: boolean): ChatResponse {
@@ -300,18 +245,13 @@ function chatResponse(chat: Chat, createInProgress: boolean): ChatResponse {
       : null,
     sessionCreateUnconfirmed: chat.sessionCreateUnconfirmedAt !== null,
     sessionCreateInProgress: createInProgress,
-    pendingInput: chat.pendingInput ?? EMPTY_PENDING_INPUT,
     pendingUserMessage: deserializePendingUserContent(chat.pendingUserMessage),
     createdAt: chat.createdAt.toISOString(),
     updatedAt: chat.updatedAt.toISOString(),
   };
 }
 
-/**
- * Projects the preview from the tail of a chat's text-bearing events. The
- * projection creates the message a `turnId` belongs to on demand, so a tail
- * yields the same last-message text a whole-stream replay would.
- */
+/** Takes the preview from the last text exchange in a chat's text-bearing tail. */
 function chatSummaryResponse(
   chat: Chat,
   agentNames: Map<string, string>,
@@ -322,25 +262,8 @@ function chatSummaryResponse(
   if (agentName === undefined) {
     throw new Error(`Agent connection not found for chat ${chat.id}`);
   }
-  const reducer = defaultMessageReducer();
-  const projection = collapseStreamedDeltas(messageTail).reduce(
-    (data, event) => reducer.reduce(data, event.payload as MessageStreamEvent),
-    reducer.initial(),
-  );
-  const lastMessage = [...projection.messages]
-    .reverse()
-    .map((message) =>
-      message.parts
-        .filter((part) => part.type === "text")
-        .map((part) => part.text)
-        .join(""),
-    )
-    .find((text) => text.length > 0) ?? null;
-  const {
-    sessionState: _sessionState,
-    pendingInput: _pendingInput,
-    ...summary
-  } = chatResponse(chat, createInProgress);
+  const lastMessage = collectExchanges(messageTail).at(-1)?.text ?? null;
+  const { sessionState: _sessionState, ...summary } = chatResponse(chat, createInProgress);
   return {
     ...summary,
     agentName,

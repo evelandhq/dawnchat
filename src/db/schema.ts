@@ -51,9 +51,6 @@ export const chats = pgTable(
     ownerIdentityRealmId: text("owner_identity_realm_id"),
     evelandProjectId: text("eveland_project_id"),
     sessionStateJson: text("session_state_json"),
-    // NULL marks a chat from before the pending-input ledger; its open batches
-    // are derived from stored events on first touch and written back.
-    pendingInputJson: text("pending_input_json"),
     pendingUserMessage: text("pending_user_message"),
     // Set before every session-create request and cleared only by proof of
     // what the Agent did with it. While set, a session may exist that this
@@ -109,17 +106,22 @@ export const events = pgTable(
     chatId: text("chat_id").notNull().references(() => chats.id, { onDelete: "cascade" }),
     eventIndex: integer("event_index").notNull(),
     sessionId: text("session_id"),
+    // The stored stream line an event came from. Stream version 27 groups
+    // several events into one line, told apart by `streamLineIndex`; rows
+    // saved from earlier versions hold one event per line and leave it NULL.
     streamIndex: integer("stream_index"),
+    streamLineIndex: integer("stream_line_index"),
     type: text("type").notNull(),
     payloadJson: text("payload_json").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true, mode: "date" }).notNull(),
   },
   (table) => [
     uniqueIndex("events_chat_id_event_index_unique").on(table.chatId, table.eventIndex),
-    uniqueIndex("events_chat_id_session_id_stream_index_unique").on(
+    uniqueIndex("events_chat_id_session_id_stream_position_unique").on(
       table.chatId,
       table.sessionId,
       table.streamIndex,
+      sql`coalesce(${table.streamLineIndex}, -1)`,
     ),
     // Serves the per-chat tail read behind chat previews.
     index("events_chat_id_type_event_index_idx").on(

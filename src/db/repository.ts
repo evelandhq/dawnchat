@@ -13,16 +13,6 @@ import {
   type ChatStatus,
   schema,
 } from "@/db/schema";
-import {
-  clearPendingBatchesForTurn,
-  EMPTY_PENDING_INPUT,
-  openPendingBatch,
-  parsePendingInput,
-  serializePendingInput,
-  settleAnsweredRequests,
-  type PendingInputRequest,
-  type PendingInputState,
-} from "@/eve/proxy-contract";
 
 export type RepositoryDb = NodePgDatabase<typeof schema>;
 
@@ -31,22 +21,11 @@ export type SessionState = z.infer<typeof sessionStateSchema>;
 const sessionStateSchema = z.object({
   sessionId: z.string().min(1),
   streamIndex: z.number().int().nonnegative().optional(),
-  /**
-   * How many replacement sessions preceded this one (absent = the chat's
-   * first). Turn ids in this session's events carry `g<generation>:` so they
-   * never collide with an earlier session's (see eve/turn-namespace).
-   */
-  generation: z.number().int().positive().optional(),
 });
 
 export type AgentConnection = typeof agentConnections.$inferSelect;
-export type Chat = Omit<
-  typeof chats.$inferSelect,
-  "sessionStateJson" | "pendingInputJson"
-> & {
+export type Chat = Omit<typeof chats.$inferSelect, "sessionStateJson"> & {
   sessionState: SessionState | null;
-  /** `null` = legacy chat, state not derived yet (see proxy-contract). */
-  pendingInput: PendingInputState | null;
 };
 export type EveEvent = Omit<typeof events.$inferSelect, "payloadJson"> & {
   payload: unknown;
@@ -130,16 +109,6 @@ export type AppendEventInput = {
   type: string;
   payload: unknown;
   /**
-   * Pending-input transition to run atomically with the insert, applied only
-   * when the event row is newly inserted — a replayed event must not reopen a
-   * settled batch.
-   */
-  pendingInput?:
-    | { open: PendingInputRequest[]; turnId?: string }
-    | { clear: true }
-    | { clearTurn: string }
-    | { settle: string[] };
-  /**
    * Session cursor to persist atomically with the insert, applied only when
    * the event row is newly inserted — a replayed event recomputes the same
    * cursor, so skipping it changes nothing and saves the write.
@@ -150,19 +119,34 @@ export type AppendEventInput = {
       eventIndex: number;
       sessionId?: never;
       streamIndex?: never;
+      streamLineIndex?: never;
     }
   | {
       eventIndex?: never;
       sessionId: string;
       streamIndex: number;
+      streamLineIndex?: number;
     }
   // An app-owned event has no Eve stream coordinates and lands at the tail.
   | {
       eventIndex?: never;
       sessionId?: never;
       streamIndex?: never;
+      streamLineIndex?: never;
     }
 );
+
+/**
+ * One stored line of a version 27 stream: every known event it holds, in
+ * order, and the chat state it leaves behind.
+ */
+export type AppendStreamLineInput = {
+  chatId: string;
+  sessionId: string;
+  line: number;
+  events: ReadonlyArray<{ type: string; lineIndex: number; payload: unknown }>;
+  sessionState: { state: SessionState; status?: ChatStatus };
+};
 
 export type Repository = {
   createAgentConnection(input: CreateAgentConnectionInput): Promise<AgentConnection>;
@@ -187,6 +171,12 @@ export type Repository = {
    */
   claimChatsForClient(clientId: string, scope: AppIdentityScope): Promise<number>;
   appendEvent(input: AppendEventInput): Promise<EveEvent>;
+  /**
+   * Stores a line's events together, so a reader never sees half of a line.
+   * Events already stored at their position are skipped, and the chat state
+   * is written only when the line added something.
+   */
+  appendStreamLine(input: AppendStreamLineInput): Promise<void>;
   listEvents(chatId: string): Promise<EveEvent[]>;
   /**
    * The tail of each chat's text-bearing events, newest turns last, capped per
@@ -203,7 +193,17 @@ export type Repository = {
    * would drop a claim another request is working under.
    */
   updateChatSessionState(chatId: string, state: SessionState, status?: ChatStatus): Promise<Chat>;
-  updateChatStatus(chatId: string, status: ChatStatus): Promise<Chat>;
+  /**
+   * Marks the chat active after Eve accepted a turn on `sessionId`, only while
+   * that session is still the chat's live one. The cursor stays the stream's.
+   */
+  markSessionActive(chatId: string, sessionId: string): Promise<void>;
+  /**
+   * Marks the chat failed after a turn on `sessionId` could not reach Eve,
+   * only while that session is still the chat's live, active one. A late
+   * failure about a session the chat has moved on from records nothing.
+   */
+  markSessionTurnFailed(chatId: string, sessionId: string): Promise<void>;
   /**
    * Claims the one session create a chat may have in flight, and records in
    * the same write that its outcome is not yet known. Returns the claim's
@@ -281,15 +281,6 @@ export type Repository = {
     token: string,
     outcome?: SessionCreateOutcome,
   ): Promise<void>;
-  /**
-   * Read-modify-write on the pending-input ledger under the same per-chat
-   * advisory lock as `appendEvent`. `fn` returns the state to persist, or
-   * `null` to leave the row untouched (including the legacy `NULL` marker).
-   */
-  updatePendingInput(
-    chatId: string,
-    fn: (current: PendingInputState | null) => PendingInputState | null,
-  ): Promise<PendingInputState | null>;
 };
 
 function parseSessionState(sessionStateJson: string | null): SessionState | null {
@@ -305,11 +296,10 @@ function parseSessionState(sessionStateJson: string | null): SessionState | null
 }
 
 function mapChat(row: typeof chats.$inferSelect): Chat {
-  const { sessionStateJson, pendingInputJson, ...rest } = row;
+  const { sessionStateJson, ...rest } = row;
   return {
     ...rest,
     sessionState: parseSessionState(sessionStateJson),
-    pendingInput: parsePendingInput(pendingInputJson),
   };
 }
 
@@ -322,13 +312,15 @@ function parseEventPayload(payloadJson: string): unknown {
 }
 
 /**
- * The event types the message projection turns into message text. A chat
- * preview only needs these, so a list never reads whole event streams.
+ * Events that carry message text, in the stored formats before and after
+ * stream version 27. `turn.settled` names which reply parts make up the turn.
  */
-const MESSAGE_TEXT_EVENT_TYPES = [
+export const MESSAGE_TEXT_EVENT_TYPES = [
   "message.received",
-  "message.appended",
   "message.completed",
+  "delivery.consumed",
+  "content.completed",
+  "turn.settled",
 ] as const;
 
 const eventColumns = {
@@ -337,6 +329,7 @@ const eventColumns = {
   eventIndex: events.eventIndex,
   sessionId: events.sessionId,
   streamIndex: events.streamIndex,
+  streamLineIndex: events.streamLineIndex,
   type: events.type,
   payloadJson: events.payloadJson,
   createdAt: events.createdAt,
@@ -374,6 +367,45 @@ function isDuplicateAgentUrlError(error: unknown): boolean {
   }
 
   return false;
+}
+
+type RepositoryTransaction = Parameters<Parameters<RepositoryDb["transaction"]>[0]>[0];
+
+/**
+ * Moves the cursor of the session the chat holds, forward only. A stream that
+ * outlived its session's replacement, or a read behind a newer one, writes
+ * nothing.
+ */
+async function writeSessionState(
+  tx: RepositoryTransaction,
+  chatId: string,
+  sessionState: { state: SessionState; status?: ChatStatus },
+): Promise<void> {
+  const { state, status } = sessionState;
+  const current = sql`${chats.sessionStateJson}::json`;
+  await tx
+    .update(chats)
+    .set({
+      sessionStateJson: JSON.stringify(state),
+      ...(status ? { status } : {}),
+      // A terminal event is Eve's stream saying the session is over.
+      ...(status === "completed" || status === "failed"
+        ? { sessionEndedAt: sql`coalesce(${chats.sessionEndedAt}, now())` }
+        : {}),
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(chats.id, chatId),
+        or(
+          isNull(chats.sessionStateJson),
+          and(
+            sql`(${current}->>'sessionId') = ${state.sessionId}`,
+            sql`coalesce((${current}->>'streamIndex')::int, 0) <= ${state.streamIndex ?? 0}`,
+          ),
+        ),
+      ),
+    );
 }
 
 export function createRepository(db: RepositoryDb): Repository {
@@ -586,7 +618,6 @@ export function createRepository(db: RepositoryDb): Repository {
         ownerIdentityRealmId: input.ownerIdentityRealmId ?? null,
         evelandProjectId: input.evelandProjectId ?? null,
         sessionStateJson: null,
-        pendingInputJson: serializePendingInput(EMPTY_PENDING_INPUT),
         pendingUserMessage: input.pendingUserMessage ?? null,
         status: "active" satisfies ChatStatus,
         createdAt: now,
@@ -730,6 +761,9 @@ export function createRepository(db: RepositoryDb): Repository {
                 eq(events.chatId, input.chatId),
                 eq(events.sessionId, input.sessionId),
                 eq(events.streamIndex, input.streamIndex),
+                input.streamLineIndex === undefined
+                  ? isNull(events.streamLineIndex)
+                  : eq(events.streamLineIndex, input.streamLineIndex),
               ),
             )
             .limit(1);
@@ -754,6 +788,7 @@ export function createRepository(db: RepositoryDb): Repository {
           eventIndex,
           sessionId: input.sessionId,
           streamIndex: input.streamIndex,
+          streamLineIndex: input.streamLineIndex,
           type: input.type,
           payloadJson: JSON.stringify(input.payload),
           createdAt: new Date(),
@@ -761,55 +796,50 @@ export function createRepository(db: RepositoryDb): Repository {
 
         const [created] = await tx.insert(events).values(record).returning();
 
-        if (input.pendingInput) {
-          const [chatRow] = await tx
-            .select({ pendingInputJson: chats.pendingInputJson })
-            .from(chats)
-            .where(eq(chats.id, input.chatId))
-            .limit(1);
-          const legacy = chatRow ? parsePendingInput(chatRow.pendingInputJson) === null : false;
-          const transition = input.pendingInput;
-          // A settle on a legacy chat keeps the NULL marker: the event just
-          // stored feeds the one-shot derivation instead, which would miss
-          // batches this write would wrongly declare empty.
-          if (chatRow && !(legacy && "settle" in transition)) {
-            const current = parsePendingInput(chatRow.pendingInputJson) ?? EMPTY_PENDING_INPUT;
-            const next =
-              "clear" in transition
-                ? EMPTY_PENDING_INPUT
-                : "clearTurn" in transition
-                  ? clearPendingBatchesForTurn(current, transition.clearTurn)
-                  : "settle" in transition
-                    ? settleAnsweredRequests(current, transition.settle)
-                    : openPendingBatch(current, {
-                        eventIndex: created.eventIndex,
-                        requests: transition.open,
-                        ...(transition.turnId ? { turnId: transition.turnId } : {}),
-                      });
-            await tx
-              .update(chats)
-              .set({ pendingInputJson: serializePendingInput(next), updatedAt: new Date() })
-              .where(eq(chats.id, input.chatId));
-          }
-        }
-
         if (input.sessionState) {
-          const status = input.sessionState.status;
-          await tx
-            .update(chats)
-            .set({
-              sessionStateJson: JSON.stringify(input.sessionState.state),
-              ...(status ? { status } : {}),
-              // A terminal event is Eve's stream saying the session is over.
-              ...(status === "completed" || status === "failed"
-                ? { sessionEndedAt: sql`coalesce(${chats.sessionEndedAt}, now())` }
-                : {}),
-              updatedAt: new Date(),
-            })
-            .where(eq(chats.id, input.chatId));
+          await writeSessionState(tx, input.chatId, input.sessionState);
         }
 
         return mapEvent(created);
+      });
+    },
+
+    async appendStreamLine(input) {
+      await db.transaction(async (tx) => {
+        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${input.chatId}))`);
+        const stored = await tx
+          .select({ lineIndex: events.streamLineIndex })
+          .from(events)
+          .where(
+            and(
+              eq(events.chatId, input.chatId),
+              eq(events.sessionId, input.sessionId),
+              eq(events.streamIndex, input.line),
+            ),
+          );
+        const storedIndexes = new Set(stored.map((row) => row.lineIndex));
+        const missing = input.events.filter((event) => !storedIndexes.has(event.lineIndex));
+        if (missing.length === 0) return;
+
+        const [{ value: lastIndex } = { value: 0 }] = await tx
+          .select({ value: sql<number>`coalesce(max(${events.eventIndex}), 0)` })
+          .from(events)
+          .where(eq(events.chatId, input.chatId));
+        const createdAt = new Date();
+        await tx.insert(events).values(
+          missing.map((event, offset) => ({
+            id: createId("evt"),
+            chatId: input.chatId,
+            eventIndex: Number(lastIndex) + offset + 1,
+            sessionId: input.sessionId,
+            streamIndex: input.line,
+            streamLineIndex: event.lineIndex,
+            type: event.type,
+            payloadJson: JSON.stringify(event.payload),
+            createdAt,
+          })),
+        );
+        await writeSessionState(tx, input.chatId, input.sessionState);
       });
     },
 
@@ -850,6 +880,7 @@ export function createRepository(db: RepositoryDb): Repository {
           eventIndex: ranked.eventIndex,
           sessionId: ranked.sessionId,
           streamIndex: ranked.streamIndex,
+          streamLineIndex: ranked.streamLineIndex,
           type: ranked.type,
           payloadJson: ranked.payloadJson,
           createdAt: ranked.createdAt,
@@ -898,18 +929,17 @@ export function createRepository(db: RepositoryDb): Repository {
       return mapChat(updated);
     },
 
-    async updateChatStatus(chatId, status) {
-      const [updated] = await db
+    async markSessionTurnFailed(chatId, sessionId) {
+      await db
         .update(chats)
-        .set({ status, updatedAt: new Date() })
-        .where(eq(chats.id, chatId))
-        .returning();
-
-      if (!updated) {
-        throw new Error(`Chat not found: ${chatId}`);
-      }
-
-      return mapChat(updated);
+        .set({ status: "failed", updatedAt: new Date() })
+        .where(
+          and(
+            eq(chats.id, chatId),
+            sql`(${chats.sessionStateJson}::json->>'sessionId') = ${sessionId}`,
+            eq(chats.status, "active"),
+          ),
+        );
     },
 
     async claimSessionCreate(chatId, leaseMs, replaceSessionId) {
@@ -979,12 +1009,25 @@ export function createRepository(db: RepositoryDb): Repository {
           and(
             eq(events.chatId, chatId),
             eq(events.sessionId, sessionId),
-            inArray(events.type, ["session.failed", "session.completed"]),
+            inArray(events.type, ["session.ended", "session.failed", "session.completed"]),
           ),
         )
         .limit(1);
 
       return row !== undefined;
+    },
+
+    async markSessionActive(chatId, sessionId) {
+      await db
+        .update(chats)
+        .set({ status: "active", updatedAt: new Date() })
+        .where(
+          and(
+            eq(chats.id, chatId),
+            sql`(${chats.sessionStateJson}::json->>'sessionId') = ${sessionId}`,
+            isNull(chats.sessionEndedAt),
+          ),
+        );
     },
 
     async markSessionEnded(chatId, sessionId) {
@@ -1043,30 +1086,6 @@ export function createRepository(db: RepositoryDb): Repository {
         token,
         outcome.clearUnconfirmed ? { sessionCreateUnconfirmedAt: null } : {},
       );
-    },
-
-    async updatePendingInput(chatId, fn) {
-      return db.transaction(async (tx) => {
-        await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${chatId}))`);
-        const [row] = await tx
-          .select({ pendingInputJson: chats.pendingInputJson })
-          .from(chats)
-          .where(eq(chats.id, chatId))
-          .limit(1);
-        if (!row) {
-          throw new Error(`Chat not found: ${chatId}`);
-        }
-        const current = parsePendingInput(row.pendingInputJson);
-        const next = fn(current);
-        if (next === null) {
-          return current;
-        }
-        await tx
-          .update(chats)
-          .set({ pendingInputJson: serializePendingInput(next), updatedAt: new Date() })
-          .where(eq(chats.id, chatId));
-        return next;
-      });
     },
   };
 }

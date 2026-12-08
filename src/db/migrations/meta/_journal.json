@@ -78,6 +78,13 @@
       "when": 1789028343602,
       "tag": "0010_session_create_claim",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1796722305015,
+      "tag": "0011_v27_stream_positions",
+      "breakpoints": true
     }
   ]
 }

@@ -21,15 +21,14 @@ Browser
 - **Eve Agents** own model context, durable Eve sessions, tools, and input
   requests. Dawn does not recreate an Agent session from display history.
 - **PostgreSQL** stores Agent connections, chats, canonical protocol events,
-  the Eve session cursor, and the pending-input ledger.
+  and the Eve session cursor.
 
 ## Domain model
 
 ```text
 AgentConnection 1 ── * Chat 1 ── * EveEvent
                          │
-                         ├── Eve session ID + stream index
-                         └── pending-input ledger
+                         └── Eve session ID + stream index
 ```
 
 An Agent connection is either:
@@ -43,8 +42,9 @@ A chat is permanently bound to one Agent. Managed Agents that leave the
 Catalog remain attached to historical chats but cannot start new turns until
 they become available again.
 
-Eve protocol events are the canonical transcript. Stream deltas are projected
-for the browser but are not retained after their durable replacement arrives.
+Eve protocol events are the canonical transcript. Stream progress lines
+(text, reasoning, and tool-input deltas) reach the browser but are never
+stored; the committed facts that complete them are.
 The chat row stores only the ID-addressed Eve session cursor needed to continue
 the remote session.
 
@@ -62,8 +62,8 @@ the remote session.
 5. Sending the first message creates a local chat. The browser then talks only
    to the chat-specific same-origin Eve proxy.
 6. The proxy creates or continues the remote Eve session, persists canonical
-   events, updates the session cursor and pending-input ledger, and streams
-   browser-safe events back to the UI.
+   events, updates the session cursor, and streams the session's records back
+   to the UI.
 
 Route pages do not query PostgreSQL directly. Browser-facing components load
 their data through the application API, while API handlers and the proxy use a

@@ -70,9 +70,7 @@ corepack pnpm db:generate
 corepack pnpm db:migrate
 ```
 
-Review generated SQL and migration metadata before committing them. For the
-historical stream-delta cleanup procedure, see
-[Eve protocol integration](eve-protocol.md#event-persistence-and-projection).
+Review generated SQL and migration metadata before committing them.
 
 ## External Eve Agents
 
@@ -81,6 +79,6 @@ Catalog. Configure its base URL and, if required, bearer or custom-header
 authentication. Dawn normalizes external base URLs and permits only one
 active connection for each normalized URL.
 
-The Agent deployment must run Eve 0.52.3 or newer (0.52.5 recommended) and implement the routes described in
+The Agent deployment must run Eve 1.0 or newer (session stream version 27) and implement the routes described in
 [Eve protocol integration](eve-protocol.md). Health checks call the Agent
 server-side; secrets are encrypted at rest and never returned to the browser.

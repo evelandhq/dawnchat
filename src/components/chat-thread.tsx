@@ -4,12 +4,21 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { UserContent } from "ai";
 import {
   ClientError,
+  SessionFailedError,
+  SessionNotActiveError,
+  TurnFailedError,
   type ClientSessionState,
-  type ConversationState,
-  type InputResponse,
-  type MessageStreamEvent,
   type PrepareSend,
+  type SessionStreamEvent,
 } from "eve/client";
+import {
+  activeTurn,
+  idle,
+  openInteractions,
+  type Answer,
+  type DeliveryOutcome,
+  type SessionView,
+} from "eve/events";
 import {
   type EveMessage,
   type EveMessagePart,
@@ -39,35 +48,29 @@ import {
 } from "@/components/chat-composer-attachments";
 import {
   ChatSteerQueue,
+  type QueuedDelivery,
   type QueuedTurn,
 } from "@/components/chat-steer-queue";
-import { EveMessageView, type InputRequestBatch } from "@/components/eve-message";
+import { EveMessageView, type InteractionControls } from "@/components/eve-message";
 import { Button } from "@/components/ui/button";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import {
-  formatEveErrorMessage,
-  sessionFailureErrorId,
-} from "@/eve/error-observability";
+import { formatEveErrorMessage } from "@/eve/error-observability";
 import {
   isAmbiguousSessionCreateStatus,
-  isRequiredKind,
   isSessionEndedRefusal,
-  pendingRequestsFromEvent,
-  resolvedInputRequestIds,
   SESSION_CREATE_NOT_ATTEMPTED_CODE,
-  type ChatEvent,
-  type PendingInputRequest,
-  type PendingInputState,
+  UNSUPPORTED_EVE_VERSION_CODE,
 } from "@/eve/proxy-contract";
 import { EvelandIdentityError } from "@/identity/client";
 import {
   CHAT_ATTACHMENT_MAX_FILES,
   CHAT_ATTACHMENT_MAX_FILE_SIZE,
   promptMessageToUserContent,
+  toMessageContent,
   userContentText,
 } from "@/lib/chat-messages";
 
-/** One outbound turn: a user message, or a reply to pending HITL requests. */
+/** One outbound turn: a user message, or answers to open interactions. */
 type TurnPayload = Parameters<PrepareSend>[0];
 
 type UpdateQueuedTurns = (
@@ -119,33 +122,12 @@ type InitialCreateState = "settled" | "pending" | "unconfirmed" | "rejected";
  */
 const CREATE_WATCH_INTERVAL_MS = 1_000;
 
-/**
- * One input batch as this client tracks it. The proxy's ledger is the
- * authority on which batches Eve is parked on; the client seeds from it,
- * appends batches from live `input.requested` events, closes optimistically
- * on `respond()`, and refetches the ledger whenever a send may have failed or
- * another actor may have settled one.
- */
-type ClientPendingBatch = {
-  key: string;
-  requests: PendingInputRequest[];
-  answered: ReadonlySet<string>;
-};
-
-function batchesFromState(state: PendingInputState): ClientPendingBatch[] {
-  return state.batches
-    .filter((batch) => batch.requests.length > 0)
-    .map((batch) => ({
-      key: batch.requests[0]!.requestId,
-      requests: batch.requests,
-      answered: new Set(batch.answered),
-    }));
-}
-
 type ChatThreadProps = {
   chat: ChatThreadSummary;
-  events: ChatEvent[];
-  pendingInput: PendingInputState;
+  /** The live session's stored events: the prefix its store resumes from. */
+  events: SessionStreamEvent[];
+  /** Messages of the chat's earlier Eve sessions, rendered above the live ones. */
+  historyMessages: EveMessage[];
   pendingUserMessage?: UserContent | null;
   getAccessToken?: () => Promise<string>;
   getCallerToken?: () => Promise<string>;
@@ -165,7 +147,7 @@ type ChatThreadProps = {
 export function ChatThread({
   chat,
   events,
-  pendingInput,
+  historyMessages,
   pendingUserMessage = null,
   getAccessToken,
   getCallerToken,
@@ -200,8 +182,7 @@ export function ChatThread({
     revision: number;
     mode: "app" | "caller";
     sourceSessionId: string | null;
-    events: ChatEvent[];
-    pendingBatches: ClientPendingBatch[];
+    events: SessionStreamEvent[];
     session?: ClientSessionState;
     retryInput?: TurnPayload;
     retryQueuedTurnId?: string;
@@ -210,15 +191,13 @@ export function ChatThread({
     mode: "app",
     sourceSessionId: chat.sessionState?.sessionId ?? null,
     events,
-    pendingBatches: batchesFromState(pendingInput),
   });
 
   const handleAuthenticationError = async (
     error: ClientError,
     retryInput: TurnPayload,
-    currentEvents: ChatEvent[],
+    currentEvents: SessionStreamEvent[],
     currentSession: ClientSessionState | undefined,
-    currentPendingBatches: ClientPendingBatch[],
     queuedTurnId?: string,
   ): Promise<void> => {
     if (
@@ -243,7 +222,6 @@ export function ChatThread({
         mode: "caller",
         sourceSessionId: chat.sessionState?.sessionId ?? null,
         events: currentEvents,
-        pendingBatches: currentPendingBatches,
         session: currentSession,
         retryInput,
         retryQueuedTurnId: queuedTurnId,
@@ -267,7 +245,7 @@ export function ChatThread({
 
   // The Caller Token survives adopting a session, but the captured events and
   // retry belong to the store that received the challenge. A new server
-  // session snapshot must seed its own history and parks, and must not replay
+  // session snapshot must seed its own history, and must not replay
   // a challenged create as a continuation of the session another caller made.
   const useAuthenticationSnapshot =
     authentication.mode === "caller" &&
@@ -283,10 +261,7 @@ export function ChatThread({
       composerText={composerText}
       setComposerText={setComposerText}
       events={useAuthenticationSnapshot ? authentication.events : events}
-      pendingInput={pendingInput}
-      initialPendingBatches={
-        useAuthenticationSnapshot ? authentication.pendingBatches : batchesFromState(pendingInput)
-      }
+      historyMessages={historyMessages}
       initialSession={useAuthenticationSnapshot ? authentication.session : undefined}
       pendingUserMessage={pendingUserMessage}
       pendingSentRef={pendingSentRef}
@@ -311,7 +286,7 @@ function ChatThreadSession({
   composerText,
   setComposerText,
   events,
-  initialPendingBatches,
+  historyMessages,
   initialSession,
   pendingUserMessage,
   pendingSentRef,
@@ -328,15 +303,13 @@ function ChatThreadSession({
 }: ChatThreadProps & {
   composerText: string;
   setComposerText: React.Dispatch<React.SetStateAction<string>>;
-  initialPendingBatches: ClientPendingBatch[];
   initialSession?: ClientSessionState;
   pendingSentRef: React.MutableRefObject<boolean>;
   onAuthenticationError(
     error: ClientError,
     retryInput: TurnPayload,
-    events: ChatEvent[],
+    events: SessionStreamEvent[],
     session: ClientSessionState | undefined,
-    pendingBatches: ClientPendingBatch[],
     queuedTurnId?: string,
   ): Promise<void>;
   queuedTurns: QueuedTurn[];
@@ -349,12 +322,9 @@ function ChatThreadSession({
   // that restarted with it would never reach its own deadline.
   const onChatStaleRef = useRef(onChatStale);
   onChatStaleRef.current = onChatStale;
-  const drainQueuedTurnRef = useRef<
-    ((settledQueuedTurnId?: string) => void) | null
-  >(null);
+  const drainQueuedTurnRef = useRef<(() => void) | null>(null);
   const latestInputRef = useRef<TurnPayload | null>(null);
   const retrySentRef = useRef(false);
-  const retryRefetchedRef = useRef(false);
   const [localError, setLocalError] = useState<string | null>(null);
   // What a create attempt in this page's lifetime settled at. `null` defers to
   // the stored chat, which is all a fresh page load has.
@@ -362,22 +332,14 @@ function ChatThreadSession({
     InitialCreateState,
     "settled"
   > | null>(null);
-  // Refs mirror the states below so callbacks and same-batch dispatches read
-  // the latest value instead of a stale render's.
-  const draftResponsesRef = useRef<ReadonlyMap<string, InputResponse>>(new Map());
-  const [draftResponses, setDraftResponses] = useState<ReadonlyMap<string, InputResponse>>(
-    draftResponsesRef.current,
-  );
-  const pendingBatchesRef = useRef<ClientPendingBatch[]>(initialPendingBatches);
-  // Every local change advances the generation; a refetch started before the
-  // latest change is stale and must not overwrite it (a slow GET returning an
-  // intermediate state would otherwise erase a batch a live event just opened).
-  const pendingGenerationRef = useRef(0);
-  const [pendingBatches, setPendingBatchesState] =
-    useState<ClientPendingBatch[]>(initialPendingBatches);
+  // The ref mirrors the drafts so callbacks read the latest value instead of a
+  // stale render's.
+  const draftsRef = useRef<ReadonlyMap<string, Answer>>(new Map());
+  const [drafts, setDraftsState] = useState<ReadonlyMap<string, Answer>>(draftsRef.current);
   const [showPendingUserMessage, setShowPendingUserMessage] = useState(
     Boolean(pendingUserMessage) &&
-      !events.some((event) => event.type === "message.received"),
+      !events.some((event) => event.type === "delivery.consumed") &&
+      !historyMessages.some((message) => message.role === "user"),
   );
   const queuedTurnsRef = useRef(queuedTurns);
   queuedTurnsRef.current = queuedTurns;
@@ -387,8 +349,36 @@ function ChatThreadSession({
       null,
   );
 
+  // Eve names each accepted delivery; a queued row leaves the queue when the
+  // delivery it was sent as is consumed, whatever its text or send order.
+  const queuedDeliveriesRef = useRef(new Map<string, string>());
+  const reportedSettledTurnsRef = useRef(settledTurnCount(events));
+  const consumedDeliveriesRef = useRef(
+    new Set(
+      events.flatMap((event) =>
+        event.type === "delivery.consumed" ? [event.data.deliveryId] : [],
+      ),
+    ),
+  );
+  // Deliveries Eve settled without reading, with the reason to show.
+  const unreadDeliveriesRef = useRef(
+    new Map(events.flatMap((event) => {
+      const reason = unreadDeliveryReason(event);
+      return reason === undefined || event.type !== "delivery.settled"
+        ? []
+        : [[event.data.deliveryId, reason] as const];
+    })),
+  );
+  // The queued row whose send has not yet returned Eve's receipt.
+  const queuedSendRef = useRef<string | null>(null);
+  const reReadEndedSessionRef = useRef<string | null>(null);
+  // Set from `onEvent`, so a drain that `onFinish` starts in the same line
+  // already sees it.
+  const sessionEndedRef = useRef(events.some((event) => event.type === "session.ended"));
+
   const removeQueuedTurn = useCallback(
     (id: string): void => {
+      queuedTurnsRef.current = queuedTurnsRef.current.filter((turn) => turn.id !== id);
       updateQueuedTurns((current) => current.filter((turn) => turn.id !== id));
       if (activeQueuedTurnIdRef.current === id) {
         activeQueuedTurnIdRef.current = null;
@@ -403,7 +393,13 @@ function ChatThreadSession({
       updateQueuedTurns((current) =>
         current.map((turn) =>
           turn.id === id
-            ? { ...turn, dispatchPolicy: undefined, error: message, status: "failed" }
+            ? {
+                ...turn,
+                delivery: undefined,
+                dispatchPolicy: undefined,
+                error: message,
+                status: "failed",
+              }
             : turn,
         ),
       );
@@ -414,124 +410,73 @@ function ChatThreadSession({
     [updateQueuedTurns],
   );
 
-  const setDrafts = (drafts: ReadonlyMap<string, InputResponse>): void => {
-    draftResponsesRef.current = drafts;
-    setDraftResponses(drafts);
-  };
-
-  const setPendingBatches = (batches: ClientPendingBatch[]): void => {
-    pendingGenerationRef.current += 1;
-    pendingBatchesRef.current = batches;
-    setPendingBatchesState(batches);
-  };
-
   /**
-   * Replaces the local view with the proxy's ledger — the record of what Eve
-   * actually accepted. Drafts survive as long as their request is still open
-   * there, so a send that never reached Eve keeps every collected answer.
+   * Applies what Eve already said about a delivery to the row it was sent as.
+   * Consumption wins over any settle. Returns whether the row is done.
    */
-  const reconcilePendingInput = (state: PendingInputState): void => {
-    const batches = batchesFromState(state);
-    setPendingBatches(batches);
-    const open = new Set<string>();
-    for (const batch of batches) {
-      for (const request of batch.requests) {
-        if (!batch.answered.has(request.requestId)) {
-          open.add(request.requestId);
-        }
+  const reconcileQueuedDelivery = useCallback(
+    (id: string, deliveryId: string): boolean => {
+      if (consumedDeliveriesRef.current.has(deliveryId)) {
+        queuedDeliveriesRef.current.delete(deliveryId);
+        removeQueuedTurn(id);
+        return true;
       }
-    }
-    setDrafts(
-      new Map(
-        [...draftResponsesRef.current].filter(([requestId]) => open.has(requestId)),
-      ),
-    );
+      const reason = unreadDeliveriesRef.current.get(deliveryId);
+      if (reason === undefined) return false;
+      queuedDeliveriesRef.current.delete(deliveryId);
+      failQueuedTurn(id, new Error(reason));
+      setLocalError(reason);
+      return true;
+    },
+    [failQueuedTurn, removeQueuedTurn],
+  );
+
+  const trackQueuedDelivery = useCallback(
+    (id: string, delivery: QueuedDelivery): void => {
+      if (reconcileQueuedDelivery(id, delivery.deliveryId)) return;
+      queuedDeliveriesRef.current.set(delivery.deliveryId, id);
+      activeQueuedTurnIdRef.current ??= id;
+      updateQueuedTurns((current) =>
+        current.map((turn) =>
+          turn.id === id && turn.delivery?.deliveryId !== delivery.deliveryId
+            ? { ...turn, delivery: { sessionId: delivery.sessionId, deliveryId: delivery.deliveryId } }
+            : turn,
+        ),
+      );
+    },
+    [reconcileQueuedDelivery, updateQueuedTurns],
+  );
+
+  const setDrafts = (next: ReadonlyMap<string, Answer>): void => {
+    draftsRef.current = next;
+    setDraftsState(next);
   };
 
-  /** Applies one authoritative live settlement without waiting for stream end. */
-  const settleLiveInput = (requestIds: readonly string[]): void => {
-    if (requestIds.length === 0) return;
-    const resolved = new Set(requestIds);
-    const batches: ClientPendingBatch[] = [];
-    for (const batch of pendingBatchesRef.current) {
-      const addressed = batch.requests.some((request) =>
-        resolved.has(request.requestId),
-      );
-      if (!addressed) {
-        batches.push(batch);
-        continue;
-      }
-      const answered = new Set([
-        ...batch.answered,
-        ...batch.requests
-          .map((request) => request.requestId)
-          .filter((requestId) => resolved.has(requestId)),
-      ]);
-      const requiredOpen = batch.requests.some(
-        (request) =>
-          isRequiredKind(request.kind) && !answered.has(request.requestId),
-      );
-      if (requiredOpen) {
-        batches.push({ ...batch, answered });
-      }
-    }
-    setPendingBatches(batches);
-    const open = new Set(
-      batches.flatMap((batch) =>
-        batch.requests
-          .filter((request) => !batch.answered.has(request.requestId))
-          .map((request) => request.requestId),
-      ),
-    );
-    setDrafts(
-      new Map(
-        [...draftResponsesRef.current].filter(([requestId]) => open.has(requestId)),
-      ),
-    );
-  };
-
-  const refetchPendingInput = async (): Promise<void> => {
-    const generation = pendingGenerationRef.current;
-    try {
-      const headers: Record<string, string> = {};
-      if (getAccessToken) {
-        headers.authorization = `Bearer ${await getAccessToken()}`;
-      }
-      const response = await fetch(
-        `/api/chats/${encodeURIComponent(chat.id)}/pending-input`,
-        { headers, cache: "no-store" },
-      );
-      if (!response.ok) return;
-      const body = (await response.json()) as { pendingInput?: PendingInputState };
-      if (body.pendingInput && pendingGenerationRef.current === generation) {
-        reconcilePendingInput(body.pendingInput);
-      }
-    } catch {
-      // The local view stands; the next reconcile trigger retries.
-    }
-  };
-
+  const session = initialSession ?? chat.sessionState ?? undefined;
   const agent = useEveAgent({
-    host: `/api/chats/${chat.id}/agent`,
+    baseUrl: `/api/chats/${chat.id}/agent`,
     auth: getAccessToken ? { bearer: getAccessToken } : undefined,
-    // Eve types `initialEvents` as its own stream but folds every seeded event
-    // through the reducer, which is how a stored `client.input.responded`
-    // reaches the message parts it answers.
-    initialEvents: events as MessageStreamEvent[],
-    initialSession: initialSession ?? chat.sessionState ?? undefined,
-    followIdle: false,
+    initialEvents: events,
+    initialSession: session,
+    // Catch-up reads what the stored events miss, and tells a session Eve no
+    // longer serves from one it does.
+    resume: session !== undefined,
+    followWhile: followsOpenWork,
     prepareSend(input) {
       latestInputRef.current = input;
       return input;
     },
     onError(error) {
-      // Covers every failed send, including a turn Eve accepted whose stream
-      // broke: the ledger recorded the acceptance (or didn't) at the 2xx.
-      void refetchPendingInput();
-
       const current = agentRef.current;
-      // A send that failed before this chat holds a session was a create, and
-      // the hook resolves `send` either way, so this is where its verdict is.
+      // Eve took the submission but this deployment cannot report on it, so
+      // nothing here may offer to send it again.
+      if (acceptedByIncompatibleDeployment(error)) {
+        const queuedTurnId = queuedSendRef.current;
+        if (queuedTurnId) removeQueuedTurn(queuedTurnId);
+        return;
+      }
+      // A send that failed before this chat holds a session was a create; the
+      // store reports it here before the send's promise rejects.
       if (pendingUserMessage && !current?.session) {
         const outcome = initialCreateFromFailure(error);
         if (outcome) setLiveInitialCreate(outcome);
@@ -550,9 +495,8 @@ function ChatThreadSession({
       // (`session_stranded`); the proxy recorded the session as over in the
       // same way.
       if (
-        error instanceof ClientError &&
-        ((error.status === 409 && !current?.session) ||
-          isSessionEndedRefusal(error.status, error.code))
+        sessionEndedByEve(error) ||
+        (ClientError.is(error) && error.status === 409 && !current?.session)
       ) {
         // The remount that re-read brings takes the store's failed delivery
         // with it, so the message goes back to the composer, which outlives
@@ -561,21 +505,16 @@ function ChatThreadSession({
         if (text) setComposerText((draft) => draft || text);
         onChatStaleRef.current?.();
       }
-      const queuedTurnId = activeQueuedTurnIdRef.current ?? undefined;
-      if (queuedTurnId) {
-        failQueuedTurn(queuedTurnId, error);
-      }
-      if (
-        error instanceof ClientError &&
-        current &&
-        retry
-      ) {
+      // A queued row fails only through its own send's rejection: this
+      // callback also reports turn and stream errors that say nothing about
+      // a row Eve has already accepted.
+      const queuedTurnId = queuedSendRef.current ?? undefined;
+      if (ClientError.is(error) && current && retry) {
         void onAuthenticationError(
           error,
           retry,
           [...current.events],
           current.session,
-          pendingBatchesRef.current,
           queuedTurnId,
         ).catch((authenticationError: unknown) => {
           setLocalError(errorMessage(authenticationError));
@@ -583,67 +522,86 @@ function ChatThreadSession({
       }
     },
     onEvent(event) {
-      if (event.type === "message.received") {
+      if (event.type === "delivery.consumed") {
         setShowPendingUserMessage(false);
-        const queuedTurnId = activeQueuedTurnIdRef.current;
-        const queuedTurn = queuedTurnsRef.current.find(
-          (turn) => turn.id === queuedTurnId,
-        );
-        if (queuedTurn && receivedMessageMatchesQueuedTurn(event, queuedTurn)) {
-          removeQueuedTurn(queuedTurn.id);
+        consumedDeliveriesRef.current.add(event.data.deliveryId);
+      }
+      const reason = unreadDeliveryReason(event);
+      if (reason !== undefined && event.type === "delivery.settled") {
+        unreadDeliveriesRef.current.set(event.data.deliveryId, reason);
+      }
+      if (event.type === "delivery.consumed" || event.type === "delivery.settled") {
+        const queuedTurnId = queuedDeliveriesRef.current.get(event.data.deliveryId);
+        if (queuedTurnId) reconcileQueuedDelivery(queuedTurnId, event.data.deliveryId);
+      }
+      if (event.type === "session.ended") {
+        sessionEndedRef.current = true;
+        for (const queuedTurnId of queuedDeliveriesRef.current.values()) {
+          failQueuedTurn(queuedTurnId, new Error(UNREAD_DELIVERY_MESSAGE));
         }
-      }
-      if (event.type === "input.requested") {
-        const requests = pendingRequestsFromEvent(event);
-        if (requests) {
-          const key = requests[0]!.requestId;
-          setPendingBatches([
-            ...pendingBatchesRef.current.filter((batch) => batch.key !== key),
-            { key, requests, answered: new Set() },
-          ]);
-        }
-      }
-      if (event.type === "input.resolved") {
-        settleLiveInput(resolvedInputRequestIds(event));
-      }
-      // A turn boundary while batches look open is the signature of another
-      // actor (a second tab, an external cancel) having settled one.
-      if (
-        (event.type === "turn.started" || event.type === "turn.cancelled") &&
-        pendingBatchesRef.current.length > 0
-      ) {
-        void refetchPendingInput();
+        queuedDeliveriesRef.current.clear();
       }
     },
     onFinish(snapshot) {
-      // A cancelled turn settles here without an error surfacing anywhere
-      // else, so every finish reconciles.
-      void refetchPendingInput();
-      const queuedTurnId = activeQueuedTurnIdRef.current;
-      if (queuedTurnId) {
-        if (snapshot.status === "ready") {
-          removeQueuedTurn(queuedTurnId);
-        } else {
-          failQueuedTurn(
-            queuedTurnId,
-            snapshot.error ?? new Error("Unable to send the queued message."),
-          );
-        }
-      }
-      if (snapshot.status === "ready") {
+      reportedSettledTurnsRef.current = settledTurnCount(snapshot.events);
+      if (snapshot.error === undefined) {
         // Finishing a turn is the authoritative queue-drain trigger. The
         // idle-state effect below remains useful for restored queues, but its
         // deferred timer can be cancelled by an unrelated parent refresh.
         // Dispatch here before that refresh so a queued message cannot strand
         // every later composer submission behind it.
-        drainQueuedTurnRef.current?.(queuedTurnId ?? undefined);
+        drainQueuedTurnRef.current?.();
         onTurnFinished?.();
       }
     },
   });
   agentRef.current = agent;
+
+  const liveSessionId = agent.session?.sessionId;
+  const sessionEnded = useMemo(
+    () => agent.events.some((event) => event.type === "session.ended"),
+    [agent.events],
+  );
+
+  // The proxy records the end; one re-read per ended session brings the
+  // chat's new status and a store without the session. It waits for the
+  // catch-up read, which may be where the end shows up.
+  const endedSessionId = sessionEnded ? liveSessionId : undefined;
+  useEffect(() => {
+    if (!endedSessionId || agent.status === "resuming" || chat.status !== "active") return;
+    if (reReadEndedSessionRef.current === endedSessionId) return;
+    reReadEndedSessionRef.current = endedSessionId;
+    onChatStaleRef.current?.();
+  }, [agent.status, chat.status, endedSessionId]);
+
+  // Eve reports only the turns it watched settle live. A turn that settled
+  // inside a catch-up read, such as a fast reply to a send, still changes the
+  // chat list and frees the queue.
+  const settledTurns = useMemo(() => settledTurnCount(agent.events), [agent.events]);
+  useEffect(() => {
+    if (agent.status === "resuming" || settledTurns <= reportedSettledTurnsRef.current) return;
+    reportedSettledTurnsRef.current = settledTurns;
+    drainQueuedTurnRef.current?.();
+    onTurnFinished?.();
+  }, [agent.status, onTurnFinished, settledTurns]);
+  // A row restored from storage may name a delivery Eve already accepted; it
+  // must wait for that delivery, never be sent a second time.
+  useEffect(() => {
+    for (const turn of queuedTurns) {
+      if (!turn.delivery || queuedDeliveriesRef.current.has(turn.delivery.deliveryId)) continue;
+      if (turn.delivery.sessionId === liveSessionId) {
+        trackQueuedDelivery(turn.id, turn.delivery);
+        if (queuedDeliveriesRef.current.has(turn.delivery.deliveryId)) {
+          agentRef.current?.follow(turn.delivery);
+        }
+      } else if (turn.status === "sending") {
+        failQueuedTurn(turn.id, new Error(UNREAD_DELIVERY_MESSAGE));
+      }
+    }
+  }, [failQueuedTurn, liveSessionId, queuedTurns, trackQueuedDelivery]);
+
   const isResuming = agent.status === "resuming";
-  const isBusy = agent.status === "submitted" || agent.status === "streaming";
+  const isBusy = isAgentBusy(agent);
   // A create another request holds the claim for is still running, whatever
   // this page last saw of its own attempt, so it outranks both. Otherwise a
   // stored chat can only say whether its last create is unconfirmed, while an
@@ -665,42 +623,33 @@ function ChatThreadSession({
   // that left no verdict — a challenge nothing answered — sits in error. Not
   // while another request is still making the create, though: that retry
   // could only collide with it, and the watch below is what ends the wait.
+  // An incompatible deployment may have taken the create already, so a retry
+  // could start a second session.
+  const incompatibleDeployment =
+    ClientError.is(agent.error) && agent.error.code === UNSUPPORTED_EVE_VERSION_CODE;
   const canRetryInitialMessage =
     !createInProgress &&
+    !incompatibleDeployment &&
     (createUnconfirmed ||
       initialCreate === "rejected" ||
-      (initialCreate === "pending" && agent.status === "error"));
-  const pendingRequestIds = useMemo(() => {
-    const ids = new Set<string>();
-    for (const batch of pendingBatches) {
-      for (const request of batch.requests) {
-        if (!batch.answered.has(request.requestId)) {
-          ids.add(request.requestId);
-        }
-      }
-    }
-    return ids;
-  }, [pendingBatches]);
-  const incompatibleDeployment =
-    agent.error instanceof ClientError &&
-    agent.error.code === "unsupported_eve_version";
+      (initialCreate === "pending" && agent.error !== undefined));
   const composerDisabled =
     readOnly || chat.status === "completed" || isResuming || incompatibleDeployment ||
     initialCreate === "pending" || initialCreate === "unconfirmed";
   const projectedMessages = queuedTurns.some(
     (turn) => turn.status === "sending" || turn.status === "failed",
   )
-    ? agent.data.messages.filter((message) => !message.metadata?.optimistic)
-    : agent.data.messages;
-  const visibleMessages =
-    showPendingUserMessage && pendingUserMessage
+    ? agent.messages.filter((message) => !message.metadata?.optimistic)
+    : agent.messages;
+  const visibleMessages = [
+    ...historyMessages,
+    ...(showPendingUserMessage && pendingUserMessage
       ? [
           pendingUserContentMessage(chat.id, pendingUserMessage),
-          ...projectedMessages.filter(
-            (message) => !message.metadata?.optimistic,
-          ),
+          ...projectedMessages.filter((message) => !message.metadata?.optimistic),
         ]
-      : projectedMessages;
+      : projectedMessages),
+  ];
 
   const dispatchQueuedTurn = useCallback(
     (id: string, requestedPolicy: "queue" | "steer"): void => {
@@ -711,13 +660,15 @@ function ChatThreadSession({
       const currentAgent = agentRef.current;
       if (!turn || !currentAgent) return;
       if (currentAgent.status === "resuming") return;
+      // A session that ended reads no more messages; the re-read replaces it.
+      if (sessionEndedRef.current) return;
 
       // If the active turn settles in the same frame as the click, Steer
       // degrades to a normal queued turn instead of cancelling nothing.
-      const busy =
-        currentAgent.status === "submitted" || currentAgent.status === "streaming";
+      const busy = isAgentBusy(currentAgent);
       const dispatchPolicy = requestedPolicy === "steer" && busy ? "steer" : "queue";
       activeQueuedTurnIdRef.current = id;
+      queuedSendRef.current = id;
       updateQueuedTurns((current) =>
         current.map((candidate) =>
           candidate.id === id
@@ -732,58 +683,32 @@ function ChatThreadSession({
       );
       setLocalError(null);
       void currentAgent
-        .send(promptMessageToUserContent(turn.message), {
+        .send(toMessageContent(promptMessageToUserContent(turn.message)), {
           turnPolicy: dispatchPolicy,
         })
+        .then((delivery) => trackQueuedDelivery(id, delivery))
         .catch((error: unknown) => {
           if (activeQueuedTurnIdRef.current !== id) return;
           failQueuedTurn(id, error);
           setLocalError(errorMessage(error));
-          const current = agentRef.current;
-          const retry = latestInputRef.current;
-          if (error instanceof ClientError && current && retry) {
-            void onAuthenticationError(
-              error,
-              retry,
-              [...current.events],
-              current.session,
-              pendingBatchesRef.current,
-              id,
-            ).catch((authenticationError: unknown) => {
-              setLocalError(errorMessage(authenticationError));
-            });
-          }
+        })
+        .finally(() => {
+          if (queuedSendRef.current === id) queuedSendRef.current = null;
         });
     },
-    [
-      composerDisabled,
-      failQueuedTurn,
-      onAuthenticationError,
-      updateQueuedTurns,
-    ],
+    [composerDisabled, failQueuedTurn, trackQueuedDelivery, updateQueuedTurns],
   );
 
   const drainQueuedTurn = useCallback(
-    (settledQueuedTurnId?: string): void => {
+    (): void => {
       if (composerDisabled || activeQueuedTurnIdRef.current) return;
-      const next = queuedTurnsRef.current.find(
-        (turn) => turn.id !== settledQueuedTurnId,
-      );
+      const next = queuedTurnsRef.current[0];
       if (!next || next.status !== "queued") return;
       dispatchQueuedTurn(next.id, "queue");
     },
     [composerDisabled, dispatchQueuedTurn],
   );
   drainQueuedTurnRef.current = drainQueuedTurn;
-
-  useEffect(() => {
-    if (!retryInput || retryRefetchedRef.current) {
-      return;
-    }
-    retryRefetchedRef.current = true;
-    void refetchPendingInput();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [retryInput]);
 
   // Both mount-time sends below are deferred one tick. StrictMode's simulated
   // remount runs this component's cleanup right after its first effects pass;
@@ -793,15 +718,16 @@ function ChatThreadSession({
   // send, so only the surviving pass sends — after the abort window has
   // closed. A real unmount clears the timer the same way.
   useEffect(() => {
-    if (!retryInput || retrySentRef.current || agent.status !== "ready") {
+    if (!retryInput || retrySentRef.current || agent.status !== "idle") {
       return;
     }
     const timer = setTimeout(() => {
-      if (agentRef.current?.status !== "ready") return;
+      if (agentRef.current?.status !== "idle") return;
       retrySentRef.current = true;
       setLocalError(null);
       if (retryQueuedTurnId) {
         activeQueuedTurnIdRef.current = retryQueuedTurnId;
+        queuedSendRef.current = retryQueuedTurnId;
         updateQueuedTurns((current) =>
           current.map((turn) =>
             turn.id === retryQueuedTurnId
@@ -810,13 +736,20 @@ function ChatThreadSession({
           ),
         );
       }
-      void sendTurn(agent, retryInput).catch((error: unknown) => {
-        retrySentRef.current = false;
-        if (retryQueuedTurnId) {
-          failQueuedTurn(retryQueuedTurnId, error);
-        }
-        setLocalError(errorMessage(error));
-      });
+      void sendTurn(agent, retryInput)
+        .then((delivery) => {
+          if (retryQueuedTurnId) trackQueuedDelivery(retryQueuedTurnId, delivery);
+        })
+        .catch((error: unknown) => {
+          retrySentRef.current = false;
+          if (retryQueuedTurnId) {
+            failQueuedTurn(retryQueuedTurnId, error);
+          }
+          setLocalError(errorMessage(error));
+        })
+        .finally(() => {
+          if (queuedSendRef.current === retryQueuedTurnId) queuedSendRef.current = null;
+        });
     }, 0);
     return () => clearTimeout(timer);
   }, [
@@ -824,6 +757,7 @@ function ChatThreadSession({
     failQueuedTurn,
     retryInput,
     retryQueuedTurnId,
+    trackQueuedDelivery,
     updateQueuedTurns,
   ]);
 
@@ -850,15 +784,16 @@ function ChatThreadSession({
       createInProgress ||
       initialCreate !== "pending" ||
       pendingSentRef.current ||
-      agent.status !== "ready"
+      agent.status !== "idle"
     ) {
       return;
     }
     const timer = setTimeout(() => {
-      if (agentRef.current?.status !== "ready") return;
+      if (agentRef.current?.status !== "idle") return;
       pendingSentRef.current = true;
       setLocalError(null);
-      void agent.send(pendingUserMessage, { turnPolicy: TURN_POLICY }).catch((error: unknown) => {
+      void agent
+        .send(toMessageContent(pendingUserMessage), { turnPolicy: TURN_POLICY }).catch((error: unknown) => {
         pendingSentRef.current = false;
         setLocalError(errorMessage(error));
       });
@@ -877,7 +812,8 @@ function ChatThreadSession({
   useEffect(() => {
     if (
       composerDisabled ||
-      retryInput ||
+      sessionEnded ||
+      (retryInput && !retrySentRef.current) ||
       (pendingUserMessage && !pendingSentRef.current) ||
       isBusy ||
       activeQueuedTurnIdRef.current
@@ -888,12 +824,8 @@ function ChatThreadSession({
     if (!next || next.status !== "queued") return;
 
     const timer = setTimeout(() => {
-      const status = agentRef.current?.status;
-      if (
-        status === "resuming" ||
-        status === "submitted" ||
-        status === "streaming"
-      ) {
+      const current = agentRef.current;
+      if (!current || current.status === "resuming" || isAgentBusy(current)) {
         return;
       }
       drainQueuedTurn();
@@ -908,6 +840,7 @@ function ChatThreadSession({
     pendingUserMessage,
     queuedTurns,
     retryInput,
+    sessionEnded,
   ]);
 
   const handleSubmit = async (message: PromptInputMessage): Promise<void> => {
@@ -932,7 +865,7 @@ function ChatThreadSession({
     setLocalError(null);
     setComposerText("");
     try {
-      await agent.send(promptMessageToUserContent(message), {
+      await agent.send(toMessageContent(promptMessageToUserContent(message)), {
         turnPolicy: TURN_POLICY,
       });
     } catch (error) {
@@ -943,86 +876,61 @@ function ChatThreadSession({
   };
 
   /**
-   * Eve resolves an input batch as a whole: the first response settles a
-   * dismissable batch and every unanswered request reaches the model as
-   * `{ status: "ignored" }`. Answers are therefore held per batch until every
-   * still-open request in that batch has one, and the payload is exactly that
-   * batch's answers — never a union across batches, which can be parked
-   * independently (subagent-proxied requests).
+   * A turn's open interactions are answered together, in one delivery, so a
+   * turn that asked several questions reaches the model with every answer at
+   * once. Answers are held as drafts until each open interaction of the turn
+   * has one; a send that fails keeps them.
    */
-  const handleInputResponse = async (response: InputResponse): Promise<void> => {
-    const batch = pendingBatchesRef.current.find((candidate) =>
-      candidate.requests.some(
-        (request) =>
-          request.requestId === response.requestId &&
-          !candidate.answered.has(request.requestId),
-      ),
+  const handleAnswer = async (answer: Answer): Promise<void> => {
+    const current = agentRef.current;
+    if (!current) return;
+    const open = openInteractions(current.view);
+    const target = open.find(
+      (interaction) => interaction.interactionId === answer.interactionId,
     );
-    if (!batch) {
-      return;
-    }
+    if (!target || target.answer) return;
 
-    const drafts = new Map(draftResponsesRef.current).set(response.requestId, response);
-    const unanswered = batch.requests.filter(
-      (request) => !batch.answered.has(request.requestId),
+    const nextDrafts = new Map(draftsRef.current).set(answer.interactionId, answer);
+    setDrafts(nextDrafts);
+    const batch = open.filter(
+      (interaction) =>
+        interaction.turnId === target.turnId &&
+        interaction.request.kind !== "sign-in" &&
+        !interaction.answer,
     );
-    const answers = unanswered.map((request) => drafts.get(request.requestId));
-    if (answers.some((answer) => answer === undefined)) {
-      setDrafts(drafts);
-      return;
-    }
+    const answers = batch.flatMap((interaction) => {
+      const draft = nextDrafts.get(interaction.interactionId);
+      return draft ? [draft] : [];
+    });
+    if (answers.length < batch.length) return;
 
-    // Drafts stay until a reconcile confirms the batch closed, so a send that
-    // never reached Eve reopens with every answer intact. The close below is
-    // optimistic; onError/onFinish refetch the ledger either way.
-    setDrafts(drafts);
     setLocalError(null);
-    setPendingBatches(
-      pendingBatchesRef.current.filter((candidate) => candidate.key !== batch.key),
-    );
     try {
-      await agent.respond(answers.filter((answer) => answer !== undefined));
+      await current.respond(answers);
+      const answered = new Set(batch.map((interaction) => interaction.interactionId));
+      setDrafts(new Map([...draftsRef.current].filter(([id]) => !answered.has(id))));
     } catch (error) {
-      // Only a turn refused before it started rejects here; a transport
-      // failure settles through `onError` instead.
       setLocalError(errorMessage(error));
-      void refetchPendingInput();
     }
   };
 
-  // Eve 0.69+ holds a turn open on a question one of its calls asked
-  // (`turn.waiting`), and the store takes the answer mid-turn.
-  const activeTurn = agent.data.activeTurnId
-    ? agent.data.turns[agent.data.activeTurnId]
-    : undefined;
-  const inputRequests: InputRequestBatch = {
-    canRespond: !composerDisabled && (!isBusy || activeTurn?.waiting === true),
-    drafts: draftResponses,
-    pending: pendingRequestIds,
-    responses: recordedResponses(agent.data.inputs),
-    respond: handleInputResponse,
+  const interactionControls: InteractionControls = {
+    canRespond: !composerDisabled,
+    drafts,
+    respond: handleAnswer,
   };
 
   /**
-   * Eve's durable `cancel()` waits for the in-flight turn's `turn.started`, POSTs
-   * `{ turnId }` to the session cancel route — this chat's per-chat proxy,
-   * which scopes its ledger clear to exactly that turn — and keeps the stream
-   * attached until the turn settles, so `turn.cancelled` still reaches the
-   * proxy's tap. That is everything the previous hand-rolled cancel fetch
-   * existed to guarantee, without the unattributable blanket clear a Stop
-   * before `turn.started` used to cause.
+   * Eve's durable `cancel()` waits for the in-flight turn to start, POSTs
+   * `{ turnId }` to this chat's proxy, and keeps the stream attached until the
+   * turn settles, so the proxy still persists the cancellation.
    */
   const handleStop = (): void => {
-    void agent
-      .cancel()
-      .catch((error: unknown) => {
-        // The turn keeps running when the cancel never reached Eve, so this
-        // failure is worth surfacing, unlike a `no_active_turn` result.
-        setLocalError(errorMessage(error));
-      })
-      .finally(() => {
-        void refetchPendingInput();
-      });
+    void agent.cancel().catch((error: unknown) => {
+      // The turn keeps running when the cancel never reached Eve, so this
+      // failure is worth surfacing.
+      setLocalError(errorMessage(error));
+    });
   };
 
   /**
@@ -1032,18 +940,14 @@ function ChatThreadSession({
    */
   const handleRetryPendingMessage = (): void => {
     const current = agentRef.current;
-    if (
-      !pendingUserMessage ||
-      !current ||
-      (current.status !== "ready" && current.status !== "error")
-    ) {
+    if (!pendingUserMessage || !current || current.status !== "idle" || !canRetryInitialMessage) {
       return;
     }
     pendingSentRef.current = true;
     setLiveInitialCreate("pending");
     setLocalError(null);
     void current
-      .send(pendingUserMessage, { turnPolicy: TURN_POLICY })
+      .send(toMessageContent(pendingUserMessage), { turnPolicy: TURN_POLICY })
       .catch((error: unknown) => {
         pendingSentRef.current = false;
         setLocalError(errorMessage(error));
@@ -1053,10 +957,7 @@ function ChatThreadSession({
   const displayedError =
     localError ??
     (agent.error
-      ? formatEveErrorMessage(
-          agent.error.message,
-          sessionFailureErrorId(agent.events.at(-1)),
-        )
+      ? formatEveErrorMessage(agent.error.message, recordedErrorId(agent.error))
       : createUnconfirmed
         ? "The previous session creation result could not be confirmed."
         : initialCreate === "rejected"
@@ -1079,9 +980,11 @@ function ChatThreadSession({
             ) : (
               visibleMessages.map((message, index) => (
                 <EveMessageView
-                  inputRequests={inputRequests}
+                  interactions={
+                    index < historyMessages.length ? EARLIER_SESSION_CONTROLS : interactionControls
+                  }
                   isStreaming={
-                    agent.status === "streaming" &&
+                    message.metadata?.status === "streaming" &&
                     index === visibleMessages.length - 1
                   }
                   key={message.id}
@@ -1145,10 +1048,11 @@ function ChatThreadSession({
                 <ChatAttachmentButton disabled={composerDisabled} />
               </PromptInputTools>
               <ChatComposerAction
-                agentStatus={agent.status}
                 composerDisabled={composerDisabled}
                 composerText={composerText}
+                hasError={agent.error !== undefined}
                 isBusy={isBusy}
+                isStreaming={visibleMessages.at(-1)?.metadata?.status === "streaming"}
                 onStop={handleStop}
               />
             </PromptInputFooter>
@@ -1160,16 +1064,18 @@ function ChatThreadSession({
 }
 
 function ChatComposerAction({
-  agentStatus,
   composerDisabled,
   composerText,
+  hasError,
   isBusy,
+  isStreaming,
   onStop,
 }: {
-  agentStatus: ReturnType<typeof useEveAgent>["status"];
   composerDisabled: boolean;
   composerText: string;
+  hasError: boolean;
   isBusy: boolean;
+  isStreaming: boolean;
   onStop: () => void;
 }): React.ReactElement {
   const attachments = usePromptInputAttachments();
@@ -1177,10 +1083,10 @@ function ChatComposerAction({
   const action = isBusy ? (hasDraft ? "queue" : "stop") : "send";
   const status =
     action === "stop"
-      ? agentStatus === "streaming"
+      ? isStreaming
         ? "streaming"
         : "submitted"
-      : agentStatus === "error"
+      : hasError
         ? "error"
         : "ready";
 
@@ -1202,17 +1108,78 @@ function ChatComposerAction({
 
 /**
  * Replays one captured turn. The payload the hook handed to `prepareSend`
- * decides whether `send(message)` or `respond(inputResponses)` re-issues it.
+ * decides whether `send(message)` or `respond(answers)` re-issues it.
  */
-async function sendTurn(
-  agent: ReturnType<typeof useEveAgent>,
-  input: TurnPayload,
-): Promise<void> {
-  const { inputResponses, message, ...options } = input;
-  if (inputResponses !== undefined) {
-    return agent.respond(inputResponses, options);
+async function sendTurn(agent: EveAgent, input: TurnPayload): Promise<QueuedDelivery> {
+  if (input.answers !== undefined) {
+    const { answers, ...options } = input;
+    return agent.respond(answers, options);
   }
+  const { message, ...options } = input;
   return agent.send(message, { ...options, turnPolicy: TURN_POLICY });
+}
+
+type EveAgent = ReturnType<typeof useEveAgent>;
+
+const UNREAD_DELIVERY_MESSAGE = "The session ended before the Agent read this message.";
+
+function settledTurnCount(events: readonly SessionStreamEvent[]): number {
+  return events.reduce((count, event) => (event.type === "turn.settled" ? count + 1 : count), 0);
+}
+
+const UNCONFIRMED_SEND_MESSAGE =
+  "The page closed before the Agent confirmed this message. Check the chat before sending it again.";
+
+/** Outcomes that end a delivery no turn consumed, with the reason shown for each. */
+const UNREAD_DELIVERY_REASONS: Partial<Record<DeliveryOutcome, string>> = {
+  failed: "The Agent did not accept this message.",
+  ignored: "The Agent did not read this message.",
+  refused: "The Agent did not accept this message.",
+};
+
+function unreadDeliveryReason(event: SessionStreamEvent): string | undefined {
+  if (event.type !== "delivery.settled") return undefined;
+  const fallback = UNREAD_DELIVERY_REASONS[event.data.outcome];
+  return fallback === undefined ? undefined : (event.data.reason ?? fallback);
+}
+
+/** An earlier session is over: its open interactions can no longer be answered. */
+const EARLIER_SESSION_CONTROLS: InteractionControls = {
+  canRespond: false,
+  drafts: new Map(),
+  respond: () => undefined,
+  sessionOver: true,
+};
+
+/** A turn paused on an interaction is idle to Eve: a plain message goes straight to it. */
+function isAgentBusy(agent: EveAgent): boolean {
+  return agent.status === "busy";
+}
+
+/**
+ * Keeps the stream open while the session has work in progress or an open
+ * turn, so an idle chat holds no connection.
+ */
+function followsOpenWork(view: SessionView): boolean {
+  return !idle(view) || activeTurn(view) !== undefined;
+}
+
+/**
+ * Eve refused the session this store holds: it is over, and the proxy has
+ * recorded it so. `409 session_not_active` reaches the client as its own
+ * error class rather than a `ClientError`.
+ */
+function acceptedByIncompatibleDeployment(error: unknown): boolean {
+  return ClientError.is(error) && error.code === UNSUPPORTED_EVE_VERSION_CODE && error.status === 409;
+}
+
+function sessionEndedByEve(error: unknown): boolean {
+  if (SessionNotActiveError.is(error)) return error.code === "session_not_active";
+  return ClientError.is(error) && isSessionEndedRefusal(error.status, error.code);
+}
+
+function recordedErrorId(error: Error): string | undefined {
+  return TurnFailedError.is(error) || SessionFailedError.is(error) ? error.info.id : undefined;
 }
 
 function pendingUserContentMessage(
@@ -1276,6 +1243,8 @@ function readQueuedTurns(chatId: string): QueuedTurn[] {
         return [];
       }
       const failed = "status" in candidate && candidate.status === "failed";
+      const delivery =
+        !failed && "delivery" in candidate ? storedDelivery(candidate.delivery) : undefined;
       return [
         {
           id: candidate.id,
@@ -1283,7 +1252,8 @@ function readQueuedTurns(chatId: string): QueuedTurn[] {
             files: candidate.message.files,
             text: candidate.message.text,
           },
-          status: failed ? "failed" : "queued",
+          status: failed ? "failed" : delivery ? "sending" : "queued",
+          ...(delivery ? { delivery } : {}),
           error:
             failed && "error" in candidate && typeof candidate.error === "string"
               ? candidate.error
@@ -1294,6 +1264,14 @@ function readQueuedTurns(chatId: string): QueuedTurn[] {
   } catch {
     return [];
   }
+}
+
+function storedDelivery(value: unknown): QueuedDelivery | undefined {
+  if (typeof value !== "object" || value === null) return undefined;
+  const { sessionId, deliveryId } = value as Record<string, unknown>;
+  return typeof sessionId === "string" && typeof deliveryId === "string"
+    ? { sessionId, deliveryId }
+    : undefined;
 }
 
 function isStoredFilePart(value: unknown): value is PromptInputMessage["files"][number] {
@@ -1318,55 +1296,19 @@ function writeQueuedTurns(chatId: string, turns: QueuedTurn[]): void {
     window.sessionStorage.setItem(
       key,
       JSON.stringify(
-        turns.map(({ dispatchPolicy: _dispatchPolicy, ...turn }) => ({
-          ...turn,
-          status: turn.status === "sending" ? "queued" : turn.status,
-        })),
+        // A send without Eve's receipt may still have reached Eve, so a
+        // reload must not send it again on its own.
+        turns.map(({ dispatchPolicy: _dispatchPolicy, ...turn }) =>
+          turn.status === "sending" && !turn.delivery
+            ? { ...turn, error: UNCONFIRMED_SEND_MESSAGE, status: "failed" }
+            : turn,
+        ),
       ),
     );
   } catch {
     // A large data-URL attachment may exceed the browser's storage quota. The
     // in-memory queue remains fully functional for the current page lifetime.
   }
-}
-
-function receivedMessageMatchesQueuedTurn(
-  event: Extract<MessageStreamEvent, { type: "message.received" }>,
-  turn: QueuedTurn,
-): boolean {
-  const text = turn.message.text.trim();
-  if (turn.message.files.length === 0) {
-    return event.data.message === text;
-  }
-  if (event.data.parts) {
-    const expectedParts = [
-      ...(text ? [{ type: "text" as const, text }] : []),
-      ...turn.message.files.map((file) => ({
-        filename: file.filename,
-        mediaType: file.mediaType,
-        type: "file" as const,
-      })),
-    ];
-    return (
-      event.data.parts.length === expectedParts.length &&
-      event.data.parts.every((part, index) => {
-        const expected = expectedParts[index];
-        if (!expected || part.type !== expected.type) return false;
-        return part.type === "text" && expected.type === "text"
-          ? part.text === expected.text
-          : part.type === "file" && expected.type === "file"
-            ? part.filename === expected.filename &&
-              part.mediaType === expected.mediaType
-            : false;
-      })
-    );
-  }
-  return (
-    (!text || event.data.message.startsWith(text)) &&
-    turn.message.files.every((file) =>
-      event.data.message.includes(file.filename?.trim() || "Attachment"),
-    )
-  );
 }
 
 /**
@@ -1386,20 +1328,10 @@ function initialCreateFromFailure(
   // resolved, before anything leaves the browser: no verdict, and no reason
   // to lock the composer behind one.
   if (error instanceof EvelandIdentityError) return null;
-  if (!(error instanceof ClientError)) return "unconfirmed";
+  if (!ClientError.is(error)) return "unconfirmed";
   if (error.code === SESSION_CREATE_NOT_ATTEMPTED_CODE) return "rejected";
   if (error.status === 401 || error.status === 409) return null;
   return isAmbiguousSessionCreateStatus(error.status) ? "unconfirmed" : "rejected";
-}
-
-function recordedResponses(
-  inputs: ConversationState["inputs"],
-): ReadonlyMap<string, InputResponse> {
-  const responses = new Map<string, InputResponse>();
-  for (const [requestId, input] of Object.entries(inputs)) {
-    if (input.response) responses.set(requestId, input.response);
-  }
-  return responses;
 }
 
 function composerPlaceholder(status: ChatThreadSummary["status"]): string {

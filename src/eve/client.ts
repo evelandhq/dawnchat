@@ -15,7 +15,7 @@ export function createEveClientForConnection(
   callerToken?: string,
 ): Client {
   return new Client({
-    host: connection.baseUrl,
+    baseUrl: connection.baseUrl,
     ...buildEveClientAuthOptions(connection, callerToken),
   });
 }

@@ -4,7 +4,11 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import type { ClientSessionState } from "eve/client";
 
 import { ChatThread, type ChatThreadSummary } from "@/components/chat-thread";
-import type { PendingInputState } from "@/eve/proxy-contract";
+import {
+  completedTurn,
+  sessionStarted,
+  type StreamLine,
+} from "@/eve/fake-eve-stream.test-helper";
 
 const refreshMock = vi.fn();
 
@@ -30,26 +34,17 @@ function chat(
   };
 }
 
-// Default identity for single-delivery fixtures; cross-delivery tests supply their own.
-function wireEvent(event: unknown): unknown {
-  const value = event as { meta?: { deliveryIds?: readonly string[] } };
-  return { ...value, meta: { ...value.meta, deliveryIds: value.meta?.deliveryIds ?? ["delivery_test"] } };
-}
-
-function ndjson(events: readonly unknown[]): Response {
-  return new Response(
-    `${events.map((event) => JSON.stringify(wireEvent(event))).join("\n")}\n`,
-    {
-      status: 200,
-      headers: {
-        "content-type": "application/x-ndjson; charset=utf-8",
-        "x-eve-stream-version": "25",
-      },
+function ndjson(lines: readonly StreamLine[]): Response {
+  return new Response(`${lines.map((line) => JSON.stringify(line)).join("\n")}\n`, {
+    status: 200,
+    headers: {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "x-eve-stream-format": "ndjson",
+      "x-eve-stream-tail-index": String(lines.length - 1),
+      "x-eve-stream-version": "27",
     },
-  );
+  });
 }
-
-const EMPTY_PENDING: PendingInputState = { batches: [] };
 
 /** Resolves after `ms`, or rejects the way real fetch does when aborted. */
 function abortableDelay(ms: number, signal: AbortSignal | null | undefined): Promise<void> {
@@ -79,10 +74,6 @@ const challenge =
  */
 function challengeFetchMock(seenAuthorization: Array<string | null>) {
   return vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(_input);
-    if (url.endsWith("/pending-input")) {
-      return Response.json({ pendingInput: EMPTY_PENDING });
-    }
     if (init?.method === "POST") {
       await abortableDelay(15, init.signal);
       const authorization = new Headers(init.headers).get("authorization");
@@ -105,7 +96,8 @@ function challengeFetchMock(seenAuthorization: Array<string | null>) {
       );
     }
     return ndjson([
-      { type: "session.waiting", data: { wait: "next-user-message" } },
+      sessionStarted(),
+      ...completedTurn("Authenticate me", "Done", { deliveryId: "delivery_test" }),
     ]);
   });
 }
@@ -125,7 +117,7 @@ describe("ChatThread challenge retry under StrictMode (next dev parity)", () => 
         <ChatThread
           chat={chat({ sessionState: null })}
           events={[]}
-          pendingInput={EMPTY_PENDING}
+          historyMessages={[]}
           pendingUserMessage="Authenticate me"
           getAccessToken={async () => "app-token"}
           getCallerToken={async () => "caller-token"}
@@ -155,7 +147,7 @@ describe("ChatThread challenge retry under StrictMode (next dev parity)", () => 
         <ChatThread
           chat={chat({ sessionCreateUnconfirmed: true, sessionState: null })}
           events={[]}
-          pendingInput={EMPTY_PENDING}
+          historyMessages={[]}
           pendingUserMessage="Run this once"
           getAccessToken={async () => "app-token"}
           getCallerToken={async () => "caller-token"}
@@ -179,7 +171,7 @@ describe("ChatThread challenge retry under StrictMode (next dev parity)", () => 
         <ChatThread
           chat={chat({ sessionCreateUnconfirmed: true, sessionState: null })}
           events={[]}
-          pendingInput={EMPTY_PENDING}
+          historyMessages={[]}
           pendingUserMessage="Run this once"
           getAccessToken={async () => "app-token"}
           getCallerToken={async () => "caller-token"}
@@ -201,7 +193,7 @@ describe("ChatThread challenge retry under StrictMode (next dev parity)", () => 
         <ChatThread
           chat={chat({ sessionState: null })}
           events={[]}
-          pendingInput={EMPTY_PENDING}
+          historyMessages={[]}
           getAccessToken={async () => "app-token"}
           getCallerToken={async () => "caller-token"}
           respondToAuthenticationChallenge={async () => "caller-token"}

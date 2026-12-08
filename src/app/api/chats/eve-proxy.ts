@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 
-import { ClientError, type MessageStreamEvent } from "eve/client";
+import type { SessionStreamEvent } from "eve/client";
 
 import { resolveAppBrowserSession } from "@/app-session";
 import {
@@ -12,32 +12,24 @@ import {
 } from "@/db/repository";
 import { getDbClient } from "@/db/provider";
 import { createEveClientForConnection } from "@/eve/client";
+import { formatEveErrorMessage, readEveErrorId } from "@/eve/error-observability";
 import {
-  formatEveErrorMessage,
-  readEveErrorId,
-  sessionFailureErrorId,
-} from "@/eve/error-observability";
-import {
-  clearPendingBatchesForTurn,
-  EMPTY_PENDING_INPUT,
-  inputRespondedEvent,
   isAmbiguousSessionCreateStatus,
   isSessionEndedRefusal,
-  pendingRequestsFromEvent,
-  readInputResponses,
-  resolvedInputRequestIds,
   SESSION_CREATE_NOT_ATTEMPTED_CODE,
-  settlePendingInput,
-  turnIdFromEvent,
-  withoutContinuationToken,
-  type PendingInputRequest,
+  UNSUPPORTED_EVE_VERSION_CODE,
 } from "@/eve/proxy-contract";
 import {
   buildSessionHandoff,
   stripSessionHandoff,
   withSessionHandoff,
 } from "@/eve/session-handoff";
-import { namespaceTurnIds, rawTurnId } from "@/eve/turn-namespace";
+import {
+  eventsOfCommit,
+  EVE_STREAM_VERSION,
+  isStoredLine,
+  parseStreamRecord,
+} from "@/eve/stream-lines";
 import {
   CallerTokenError,
   callerTokenErrorResponse,
@@ -46,9 +38,21 @@ import {
 import { resolveEvelandConfig } from "@/identity/config";
 
 const NDJSON_CONTENT_TYPE = "application/x-ndjson; charset=utf-8";
-const NDJSON_STREAM_FORMAT = "ndjson";
-const NORMALIZED_STREAM_VERSION = "25";
 const SESSION_NOT_ACTIVE_RETRY_DELAYS_MS = [250, 500, 1_000] as const;
+/**
+ * How long a stream Eve does not find is asked for again before the session
+ * counts as gone, with the backoff Eve's own client uses. A session can be
+ * briefly unknown to the route serving it right after it is created.
+ */
+const STREAM_NOT_FOUND_RETRY_DELAYS_MS = [250, 500, 1_000, 2_000] as const;
+/** Query parameters of Eve's stream route the browser's client may send. */
+const FORWARDED_STREAM_PARAMS = ["startIndex", "includeTailIndex", "follow"] as const;
+/** Response headers of Eve's stream route the browser's client reads. */
+const FORWARDED_STREAM_HEADERS = [
+  "x-eve-session-id",
+  "x-eve-stream-format",
+  "x-eve-stream-tail-index",
+] as const;
 
 /**
  * How long one create attempt may take before Dawn abandons it. Eve waits on
@@ -77,13 +81,6 @@ function createAttemptTimeoutMs(): number {
 function createClaimLeaseMs(): number {
   return createAttemptTimeoutMs() * 2;
 }
-
-/** Forwarded to the browser but never persisted; see `persistEvent`. */
-const STREAM_DELTA_EVENT_TYPES = new Set([
-  "action.input.appended",
-  "message.appended",
-  "reasoning.appended",
-]);
 
 type ProxyContext = {
   chat: Chat;
@@ -158,9 +155,7 @@ export async function proxyCancelEveTurn(
   if (resolved instanceof Response) {
     return resolved;
   }
-
-  const session = resolved.chat.sessionState;
-  if (session?.sessionId !== sessionId) {
+  if (resolved.chat.sessionState?.sessionId !== sessionId) {
     return errorResponse("Eve session does not belong to this chat", 409);
   }
 
@@ -169,49 +164,36 @@ export async function proxyCancelEveTurn(
     return input;
   }
   const turnId = stringValue(input.turnId);
-  // The browser names turns as it saw them, generation prefix included; Eve
-  // knows only its own id.
-  const eveTurnId = turnId === undefined ? undefined : rawTurnId(turnId);
 
+  let remote: Response;
   try {
-    const result = await resolved.client.sessions
-      .attach(sessionId, { streamIndex: session.streamIndex ?? 0 })
-      .cancel(eveTurnId ? { turnId: eveTurnId } : undefined);
-    // Only `accepted` proves Eve tore anything down. A `no_active_turn` cancel
-    // (the session was parked between turns) leaves Eve's batch alive, and
-    // clearing the ledger for it would hide the controls while every later
-    // message is silently deferred.
-    //
-    // A caller that named the turn it was stopping gets the same turn-scoped
-    // clear the stream tap applies. Eve steering may also race before the
-    // client knows that id and issue an unattributed accepted cancel; clearing
-    // every batch in that case would hide unrelated parks. The attached stream
-    // remains authoritative and its `turn.cancelled` event clears the exact
-    // turn when it arrives.
-    if (turnId && cancelWasAccepted(result)) {
-      await resolved.repository
-        .updatePendingInput(resolved.chat.id, (current) =>
-          current && clearPendingBatchesForTurn(current, turnId),
-        )
-        .catch((error: unknown) => {
-          console.error(`Failed to clear pending input for ${resolved.chat.id}:`, error);
-        });
-    }
-    return Response.json(result, {
-      status: 200,
-      headers: { "cache-control": "no-store" },
+    remote = await resolved.client.fetch(
+      `/eve/v1/session/${encodeURIComponent(sessionId)}/cancel`,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(turnId ? { turnId } : {}),
+        signal: request.signal,
+      },
+    );
+  } catch (error) {
+    console.error("Unable to cancel the Eve turn", {
+      chatId,
+      sessionId,
+      ...eveFailureDetails(error),
     });
-  } catch {
     return errorResponse("Unable to cancel the Eve turn", 502);
   }
-}
-
-function cancelWasAccepted(result: unknown): boolean {
-  return (
-    typeof result === "object" &&
-    result !== null &&
-    (result as { status?: unknown }).status === "accepted"
-  );
+  if (!remote.ok) {
+    return forwardErrorResponse(remote, chatId);
+  }
+  return new Response(await remote.text(), {
+    status: remote.status,
+    headers: {
+      "cache-control": "no-store",
+      "content-type": remote.headers.get("content-type") ?? "application/json; charset=utf-8",
+    },
+  });
 }
 
 export async function proxyEveSessionStream(
@@ -230,40 +212,23 @@ export async function proxyEveSessionStream(
   }
 
   const requestUrl = new URL(request.url);
-  const parsedStartIndex = parseStartIndex(requestUrl.searchParams.get("startIndex"));
-  if (parsedStartIndex === null) {
+  const startIndex = parseStartIndex(requestUrl.searchParams.get("startIndex"));
+  if (startIndex === null) {
     return errorResponse("Invalid stream startIndex", 400);
   }
-
-  const abort = new AbortController();
-  if (request.signal.aborted) {
-    abort.abort();
-  } else {
-    request.signal.addEventListener("abort", () => abort.abort(), { once: true });
+  const query = new URLSearchParams();
+  for (const name of FORWARDED_STREAM_PARAMS) {
+    const value = requestUrl.searchParams.get(name);
+    if (value !== null) query.set(name, value);
   }
-  const iterator = resolved.client.sessions
-    .attach(sessionId, { streamIndex: parsedStartIndex })
-    .stream({ startIndex: parsedStartIndex, signal: abort.signal })
-    [Symbol.asyncIterator]();
-  let first: IteratorResult<MessageStreamEvent>;
+  const path = `/eve/v1/session/${encodeURIComponent(sessionId)}/stream${
+    query.size > 0 ? `?${query}` : ""
+  }`;
+
+  let upstream: Response;
   try {
-    first = await iterator.next();
+    upstream = await openUpstreamStream(resolved, path, request.signal);
   } catch (error) {
-    if (streamFailureEndsSession(error)) {
-      await resolved.repository
-        .markSessionEnded(resolved.chat.id, sessionId)
-        .catch((markError: unknown) => {
-          console.error(`Failed to record the ended session for ${chatId}:`, markError);
-        });
-    }
-    if (error instanceof ClientError && isSessionEndedRefusal(error.status, error.code)) {
-      // Forwarded as Eve gave it, so the browser's client reads the same code
-      // and asks for the re-read that drops the session.
-      return forwardErrorResponse(
-        new Response(error.body, { status: error.status, headers: error.headers }),
-        chatId,
-      );
-    }
     console.error("Unable to open the Eve session stream", {
       chatId,
       sessionId,
@@ -272,24 +237,84 @@ export async function proxyEveSessionStream(
     return errorResponse("Unable to reach Eve agent", 502);
   }
 
-  const persisted = createPersistedEventStream({
-    abort,
-    chat: resolved.chat,
-    first,
-    iterator,
-    repository: resolved.repository,
-    session,
-    sessionId,
-    startIndex: parsedStartIndex,
-  });
+  if (!upstream.ok) {
+    const code = await readErrorCode(upstream);
+    if (upstream.status === 404 || isSessionEndedRefusal(upstream.status, code)) {
+      await resolved.repository
+        .markSessionEnded(resolved.chat.id, sessionId)
+        .catch((markError: unknown) => {
+          console.error(`Failed to record the ended session for ${chatId}:`, markError);
+        });
+    }
+    if (upstream.status === 404) {
+      // Asked again past the window a new session can be unknown in: the
+      // session is gone. Answered the way Eve answers a stream whose history
+      // expired, so the browser's client stops retrying and asks for the
+      // re-read that drops it.
+      return Response.json(
+        { code: "session_expired", error: "Session not found.", ok: false },
+        { status: 410, headers: { "cache-control": "no-store" } },
+      );
+    }
+    return forwardErrorResponse(upstream, chatId);
+  }
+
+  const streamVersion = upstream.headers.get("x-eve-stream-version");
+  if (streamVersion !== EVE_STREAM_VERSION || !upstream.body) {
+    await upstream.body?.cancel().catch(() => {});
+    console.error("The Eve agent sent an unsupported session stream", {
+      chatId,
+      sessionId,
+      streamVersion,
+    });
+    // Not retryable for Eve's client, and not a session that is over: the
+    // same session reads again once its Agent runs a supported eve.
+    return Response.json(
+      {
+        code: UNSUPPORTED_EVE_VERSION_CODE,
+        error: "This Agent runs an eve version before 1.0. Upgrade its deployment to eve 1.0 or newer to continue this chat.",
+      },
+      { status: 422, headers: { "cache-control": "no-store" } },
+    );
+  }
+
   const headers = new Headers({
     "cache-control": "no-store",
     "content-type": NDJSON_CONTENT_TYPE,
-    "x-eve-stream-format": NDJSON_STREAM_FORMAT,
-    "x-eve-stream-version": NORMALIZED_STREAM_VERSION,
+    "x-eve-stream-version": EVE_STREAM_VERSION,
   });
+  for (const name of FORWARDED_STREAM_HEADERS) {
+    const value = upstream.headers.get(name);
+    if (value !== null) headers.set(name, value);
+  }
 
-  return new Response(persisted, { status: 200, headers });
+  return new Response(
+    createPersistedLineStream({
+      body: upstream.body,
+      chat: resolved.chat,
+      repository: resolved.repository,
+      sessionId,
+      signal: request.signal,
+      startIndex,
+    }),
+    { status: 200, headers },
+  );
+}
+
+async function openUpstreamStream(
+  context: ProxyContext,
+  path: string,
+  signal: AbortSignal,
+): Promise<Response> {
+  for (let retryIndex = 0; ; retryIndex += 1) {
+    const response = await context.client.fetch(path, { cache: "no-store", signal });
+    const retryDelay = STREAM_NOT_FOUND_RETRY_DELAYS_MS[retryIndex];
+    if (response.status !== 404 || retryDelay === undefined) {
+      return response;
+    }
+    await response.body?.cancel().catch(() => {});
+    await waitForSessionRetry(retryDelay, signal);
+  }
 }
 
 async function proxyTurnRequest(
@@ -303,7 +328,7 @@ async function proxyTurnRequest(
     return input;
   }
 
-  const body = withoutContinuationToken({ ...input });
+  const body = { ...input };
   // The browser never names the operation: a caller-chosen id could make one
   // chat's create adopt the session another chat committed.
   delete body.operationId;
@@ -427,7 +452,9 @@ async function forwardTurn(
       claim.settlement.settled = true;
       return;
     }
-    await context.repository.updateChatStatus(context.chat.id, "failed");
+    if (sessionId !== undefined) {
+      await context.repository.markSessionTurnFailed(context.chat.id, sessionId);
+    }
   };
 
   const logUnreachable = (error: unknown): void => {
@@ -522,17 +549,9 @@ async function forwardTurn(
   }
 
   const isContinuing = currentSession?.sessionId === resolvedSessionId;
-  // A replacement session is one generation on from the session it replaces;
-  // its turn ids are namespaced by that (see eve/turn-namespace).
-  const generation = isContinuing
-    ? currentSession?.generation
-    : currentSession
-      ? (currentSession.generation ?? 0) + 1
-      : undefined;
   const nextSession: SessionState = {
     sessionId: resolvedSessionId,
     streamIndex: isContinuing ? (currentSession?.streamIndex ?? 0) : 0,
-    ...(generation ? { generation } : {}),
   };
   if (claim) {
     // Nothing about this chat is this request's to write once its claim has
@@ -550,28 +569,23 @@ async function forwardTurn(
       );
       return errorResponse("A session create for this chat is already in progress", 409);
     }
+  } else if (isContinuing) {
+    await context.repository.markSessionActive(context.chat.id, resolvedSessionId);
   } else {
     await context.repository.updateChatSessionState(context.chat.id, nextSession, "active");
   }
-  if (!isContinuing) {
-    // Batches belong to a session; none survive its replacement.
-    await context.repository
-      .updatePendingInput(context.chat.id, () => EMPTY_PENDING_INPUT)
-      .catch((error: unknown) => {
-        console.error(`Failed to clear pending input for ${context.chat.id}:`, error);
-      });
-  }
   await context.repository.clearPendingUserMessage(context.chat.id);
-  await recordInputResponses(context, body);
 
-  // The POST already succeeded. Preserve the session and accepted HITL answers
-  // before reporting incompatibility; never retry or invent a delivery identity.
-  if (sessionId && body.message !== undefined && !stringValue(payload.deliveryId)) {
+  // The POST already succeeded. Preserve the session before reporting
+  // incompatibility; never retry or invent a delivery identity.
+  // Eve's client follows every message and answer by its delivery, and fails
+  // one without it after the Agent has already taken it.
+  if ((body.message !== undefined || body.answers !== undefined) && !stringValue(payload.deliveryId)) {
     return Response.json(
       {
-        code: "unsupported_eve_version",
+        code: UNSUPPORTED_EVE_VERSION_CODE,
         accepted: true,
-        error: "This Agent cannot reliably continue chats. Upgrade its deployment to Eve 0.52.3 or newer (0.52.5 recommended), then start a new chat. This message was already accepted and may still be running; do not resend it.",
+        error: "This Agent cannot reliably continue chats. Upgrade its deployment to eve 1.0 or newer, then start a new chat. This message was already accepted and may still be running; do not resend it.",
       },
       { status: 409, headers: { "cache-control": "no-store" } },
     );
@@ -579,50 +593,10 @@ async function forwardTurn(
 
   const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
   headers.set("x-eve-session-id", resolvedSessionId);
-  return new Response(JSON.stringify(withoutContinuationToken(payload)), {
+  return new Response(JSON.stringify(payload), {
     status: remote.status,
     headers,
   });
-}
-
-/**
- * Records the answers a turn carried: a `client.input.responded` event so a
- * replay can show them, and a ledger settle so the answered batch stops
- * reading as open. This is the only point that observes Eve accepting a turn
- * — the acceptance signal the browser never gets.
- *
- * The Agent accepted the turn by the time this runs, so failing the request
- * over the record would cost more than losing it: the batch re-offers and a
- * re-answer degrades to Eve's stale-response handling.
- */
-async function recordInputResponses(
-  context: ProxyContext,
-  body: Record<string, unknown>,
-): Promise<void> {
-  const responses = readInputResponses(body);
-  if (responses.length === 0) {
-    return;
-  }
-
-  const event = inputRespondedEvent(responses, Date.now());
-  try {
-    await context.repository.appendEvent({
-      chatId: context.chat.id,
-      type: event.type,
-      payload: event,
-    });
-  } catch (error) {
-    console.error(`Failed to record input responses for ${context.chat.id}:`, error);
-  }
-  try {
-    await context.repository.updatePendingInput(context.chat.id, (current) =>
-      // A legacy chat keeps its NULL marker; the recorded event above feeds
-      // the later derivation instead.
-      current === null ? null : settlePendingInput(current, responses),
-    );
-  } catch (error) {
-    console.error(`Failed to settle pending input for ${context.chat.id}:`, error);
-  }
 }
 
 async function postTurn(
@@ -636,7 +610,7 @@ async function postTurn(
     : "/eve/v1/session";
   const requestBody = JSON.stringify(body);
   const retrySessionActivation =
-    sessionId !== undefined && "message" in body && !("inputResponses" in body);
+    sessionId !== undefined && "message" in body && !("answers" in body);
 
   for (let retryIndex = 0; ; retryIndex += 1) {
     const response = await context.client.fetch(path, {
@@ -676,28 +650,12 @@ async function readErrorCode(response: Response): Promise<string | undefined> {
 }
 
 /**
- * Whether a stream failure is Eve's word that the session is over: it does
- * not know the session any more, and its client already spent its reconnect
- * attempts asking, or Eve or Eveland refused it outright as stranded or
- * expired. Recorded so a create may replace the session.
- */
-function streamFailureEndsSession(error: unknown): error is ClientError {
-  return (
-    error instanceof ClientError &&
-    (error.status === 404 || isSessionEndedRefusal(error.status, error.code))
-  );
-}
-
-/**
  * What a failed Eve call is logged with. An Agent's answer is logged by its
  * status and code only, like `forwardErrorResponse`, never its message; any
  * other failure by its message and cause, since a refused connection surfaces
  * only as the cause of fetch's "fetch failed".
  */
 function eveFailureDetails(error: unknown): Record<string, unknown> {
-  if (error instanceof ClientError) {
-    return { status: error.status, ...(error.code ? { code: error.code } : {}) };
-  }
   if (!(error instanceof Error)) {
     return { error: String(error) };
   }
@@ -808,11 +766,9 @@ function createSessionOperationId(chatId: string): string {
 /**
  * Resolves the chat a request may act on, honouring every credential the chat
  * routes accept: the anonymous browser session, an App Token, and a Caller
- * Token issued after an Eveland challenge. Routes that only read chat data
- * (the pending-input ledger) share this so a Caller Token client is not
- * locked out of reconciliation.
+ * Token issued after an Eveland challenge.
  */
-export async function resolveProxyChat(
+async function resolveProxyChat(
   request: Request,
   chatId: string,
 ): Promise<{ chat: Chat; repository: Repository; callerToken?: string } | Response> {
@@ -909,101 +865,96 @@ export async function resolveProxyChat(
   return { chat, repository, callerToken };
 }
 
-function createPersistedEventStream(input: {
-  abort: AbortController;
+/**
+ * Relays Eve's stream line by line. Each commit line's events are stored, with
+ * the cursor past that line, before the line reaches the browser; progress
+ * lines (streamed text, tool input, preliminary output) and transport records
+ * pass through untouched. Both readers count the same stored lines from the
+ * same start, so the browser's cursor and the stored one agree.
+ */
+function createPersistedLineStream(input: {
+  body: ReadableStream<Uint8Array>;
   chat: Chat;
-  first: IteratorResult<MessageStreamEvent>;
-  iterator: AsyncIterator<MessageStreamEvent>;
   repository: Repository;
-  session: SessionState;
   sessionId: string;
+  /** The browser's request: its close ends the relay, which is not a failure. */
+  signal: AbortSignal;
   startIndex: number;
 }): ReadableStream<Uint8Array> {
+  const reader = input.body.getReader();
+  const decoder = new TextDecoder();
   const encoder = new TextEncoder();
-  let buffered: IteratorResult<MessageStreamEvent> | null = input.first;
-  let nextStreamIndex = input.startIndex;
-  let latestCursor = input.session.streamIndex ?? 0;
-  let currentSession: SessionState = input.session;
+  let buffered = "";
+  let line = input.startIndex;
+  let cancelled = false;
 
-  const persistEvent = async (
-    event: MessageStreamEvent,
-  ): Promise<{ event: MessageStreamEvent; terminal: boolean }> => {
-    const browserEvent = namespaceTurnIds(
-      stripSessionHandoff(redactWaitingContinuationToken(event, input.sessionId)),
-      input.session.generation,
-    );
-    const eventStreamIndex = nextStreamIndex;
-    nextStreamIndex += 1;
-    latestCursor = Math.max(latestCursor, nextStreamIndex);
-    currentSession = {
-      ...currentSession,
-      streamIndex: latestCursor,
-    };
-
-    // Incremental text, reasoning, and tool-input events are renderer traffic,
-    // not domain events. Completed text/reasoning or the validated
-    // `actions.requested` call supersedes each run, and a resume replays the
-    // missing deltas from Eve by cursor. Deltas are forwarded and counted in
-    // the cursor, never persisted — the next stored event carries the cursor
-    // they advanced. A crash inside a delta run leaves the stored cursor behind
-    // the stream; the reconnect replays the gap and the (session, stream index)
-    // key absorbs rows it already has.
-    if (STREAM_DELTA_EVENT_TYPES.has(browserEvent.type)) {
-      return { event: browserEvent, terminal: false };
+  const relay = async (text: string): Promise<string> => {
+    const record = parseStreamRecord(text);
+    if (record.kind === "transport") {
+      if (record.next !== undefined) line = Math.max(line, record.next);
+      return text;
+    }
+    const position = line;
+    if (isStoredLine(record)) line += 1;
+    if (record.kind !== "commit") {
+      return text;
     }
 
-    const status = chatStatusFromEvent(event);
-    await input.repository.appendEvent({
-      chatId: input.chat.id,
-      sessionId: input.sessionId,
-      streamIndex: eventStreamIndex,
-      type: browserEvent.type,
-      payload: browserEvent,
-      pendingInput: pendingInputTransition(browserEvent),
-      sessionState: { state: currentSession, ...(status ? { status } : {}) },
-    });
-    const errorId = sessionFailureErrorId(browserEvent);
-    if (errorId) {
-      console.error("Eve agent session failed", {
+    const facts = record.facts.map((fact) => stripSessionHandoff(fact));
+    const changed = facts.some((fact, index) => fact !== record.facts[index]);
+    const events = eventsOfCommit({ ...record, facts }, position);
+    if (events.length > 0) {
+      const status = chatStatusFromEvents(events);
+      await input.repository.appendStreamLine({
         chatId: input.chat.id,
         sessionId: input.sessionId,
-        errorId,
+        line: position,
+        events: events.map((event) => ({
+          type: event.type,
+          lineIndex: event.meta.position.index,
+          payload: event,
+        })),
+        sessionState: {
+          state: { sessionId: input.sessionId, streamIndex: position + 1 },
+          ...(status ? { status } : {}),
+        },
       });
+      logSessionFailure(input.chat.id, input.sessionId, events);
     }
-    return { event: browserEvent, terminal: status !== undefined };
+    return changed ? JSON.stringify({ at: record.at, facts }) : text;
   };
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const next = buffered ?? (await input.iterator.next());
-        buffered = null;
-        if (next.done) {
-          controller.close();
-          return;
-        }
-
-        const persisted = await persistEvent(next.value);
-        controller.enqueue(encoder.encode(`${JSON.stringify(persisted.event)}\n`));
-        if (persisted.terminal) {
-          input.abort.abort();
-          void input.iterator.return?.();
-          controller.close();
+        for (;;) {
+          const newline = buffered.indexOf("\n");
+          if (newline >= 0) {
+            const text = buffered.slice(0, newline).trim();
+            buffered = buffered.slice(newline + 1);
+            if (text.length === 0) continue;
+            controller.enqueue(encoder.encode(`${await relay(text)}\n`));
+            return;
+          }
+          const chunk = await reader.read();
+          if (chunk.done) {
+            buffered += decoder.decode();
+            const rest = buffered.trim();
+            buffered = "";
+            if (rest.length > 0) {
+              controller.enqueue(encoder.encode(`${await relay(rest)}\n`));
+            }
+            controller.close();
+            return;
+          }
+          buffered += decoder.decode(chunk.value, { stream: true });
         }
       } catch (error) {
-        if (input.abort.signal.aborted) {
+        await reader.cancel().catch(() => {});
+        if (cancelled) return;
+        if (input.signal.aborted) {
           controller.close();
           return;
-        }
-        // A reconnect inside an open stream can meet the same refusal an
-        // open can — an Agent rebuilt mid-turn answers `session_stranded` —
-        // and it is recorded the same way.
-        if (streamFailureEndsSession(error)) {
-          await input.repository
-            .markSessionEnded(input.chat.id, input.sessionId)
-            .catch((markError: unknown) => {
-              console.error(`Failed to record the ended session for ${input.chat.id}:`, markError);
-            });
         }
         console.error("The Eve session stream failed", {
           chatId: input.chat.id,
@@ -1013,79 +964,38 @@ function createPersistedEventStream(input: {
         controller.error(error);
       }
     },
-    cancel() {
-      input.abort.abort();
-      void input.iterator.return?.();
+    async cancel() {
+      cancelled = true;
+      await reader.cancel().catch(() => {});
     },
   });
 }
 
-/**
- * The ledger transition an event carries. An `input.requested` opens its batch
- * under the turn that raised it; `input.resolved` marks every terminal HITL
- * outcome from any channel. A terminal session closes every park; a cancelled
- * turn closes only the parks that turn owns, while other batches stay parked
- * and answerable.
- * Turn boundaries deliberately map to nothing — Eve emits them without
- * resolving anything (a re-parked required batch), so only real teardown
- * events clear.
- */
-function pendingInputTransition(
-  event: MessageStreamEvent,
-):
-  | { open: PendingInputRequest[]; turnId?: string }
-  | { clear: true }
-  | { clearTurn: string }
-  | { settle: string[] }
-  | undefined {
-  if (event.type === "input.requested") {
-    const requests = pendingRequestsFromEvent(event);
-    if (!requests) return undefined;
-    const turnId = turnIdFromEvent(event);
-    return { open: requests, ...(turnId ? { turnId } : {}) };
-  }
-  if (event.type === "input.resolved") {
-    const requestIds = resolvedInputRequestIds(event);
-    return requestIds.length > 0 ? { settle: requestIds } : undefined;
-  }
-  if (event.type === "turn.cancelled") {
-    const turnId = turnIdFromEvent(event);
-    // A cancel that names no turn is unattributable; keeping every batch is
-    // the recoverable direction (see `clearPendingBatchesForTurn`).
-    return turnId ? { clearTurn: turnId } : undefined;
-  }
-  if (event.type === "session.completed" || event.type === "session.failed") {
-    return { clear: true };
+function chatStatusFromEvents(
+  events: readonly SessionStreamEvent[],
+): Chat["status"] | undefined {
+  for (const event of events) {
+    if (event.type !== "session.ended") continue;
+    return event.data.outcome === "failed" ? "failed" : "completed";
   }
   return undefined;
 }
 
-/**
- * Eve's `session.waiting` continuation token is a channel-local capability.
- * It stays server-side; the browser and durable history receive the public
- * session ID in its place.
- */
-function redactWaitingContinuationToken(
-  event: MessageStreamEvent,
+function logSessionFailure(
+  chatId: string,
   sessionId: string,
-): MessageStreamEvent {
-  if (event.type !== "session.waiting") return event;
-  const data = event.data as unknown;
-  const safeData =
-    data && typeof data === "object" && !Array.isArray(data)
-      ? (data as Record<string, unknown>)
-      : {};
-  return {
-    ...event,
-    data: { ...withoutContinuationToken(safeData), continuationToken: sessionId },
-  } as MessageStreamEvent;
-}
-
-function chatStatusFromEvent(event: MessageStreamEvent): Chat["status"] | undefined {
-  if (event.type === "session.waiting") return "active";
-  if (event.type === "session.completed") return "completed";
-  if (event.type === "session.failed") return "failed";
-  return undefined;
+  events: readonly SessionStreamEvent[],
+): void {
+  for (const event of events) {
+    if (event.type !== "session.ended" || event.data.outcome !== "failed") continue;
+    const errorId = readEveErrorId(event.data.error?.id);
+    console.error("Eve agent session failed", {
+      chatId,
+      sessionId,
+      ...(event.data.error?.code ? { code: event.data.error.code } : {}),
+      ...(errorId ? { errorId } : {}),
+    });
+  }
 }
 
 function parseStartIndex(value: string | null): number | null {

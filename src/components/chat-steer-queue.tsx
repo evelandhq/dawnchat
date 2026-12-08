@@ -9,6 +9,12 @@ import { Separator } from '@/components/ui/separator';
 import { Spinner } from '@/components/ui/spinner';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 
+/** The receipt Eve gave a queued message it accepted. */
+export type QueuedDelivery = {
+  sessionId: string;
+  deliveryId: string;
+};
+
 export type QueuedTurn = {
   id: string;
   message: {
@@ -17,6 +23,8 @@ export type QueuedTurn = {
   };
   status: 'failed' | 'queued' | 'sending';
   dispatchPolicy?: 'queue' | 'steer';
+  /** Set once Eve accepts the message; the row leaves when Eve consumes this delivery. */
+  delivery?: QueuedDelivery;
   error?: string;
 };
 

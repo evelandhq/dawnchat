@@ -61,6 +61,62 @@ describe("repository", () => {
     expect(released?.sessionCreateUnconfirmedAt).toBeInstanceOf(Date);
   });
 
+  it("lets only the chat's live session move its cursor, and only forward", async () => {
+    const repository = createRepository(db);
+    const agent = await repository.createAgentConnection({
+      name: "Cursor Agent",
+      baseUrl: "https://cursor.example.com",
+      authType: "none",
+    });
+    const chat = await repository.createChat({ agentConnectionId: agent.id, title: "Cursor" });
+    await repository.updateChatSessionState(chat.id, { sessionId: "ses_new", streamIndex: 4 }, "active");
+    const line = (sessionId: string, at: number, status?: "failed") => ({
+      chatId: chat.id,
+      sessionId,
+      line: at,
+      events: [{ type: "turn.settled", lineIndex: 0, payload: { type: "turn.settled" } }],
+      sessionState: { state: { sessionId, streamIndex: at + 1 }, ...(status ? { status } : {}) },
+    });
+
+    // A stream of the replaced session ends late, reporting its failure.
+    await repository.appendStreamLine(line("ses_old", 9, "failed"));
+    // A read that started behind the live cursor stores an older line.
+    await repository.appendStreamLine(line("ses_new", 1));
+
+    const stored = await repository.getChat(chat.id);
+    expect(stored?.sessionState).toEqual({ sessionId: "ses_new", streamIndex: 4 });
+    expect(stored?.status).toBe("active");
+
+    await repository.appendStreamLine(line("ses_new", 4));
+    expect((await repository.getChat(chat.id))?.sessionState).toEqual({
+      sessionId: "ses_new",
+      streamIndex: 5,
+    });
+  });
+
+  it("reactivates a chat only for its live, unended session", async () => {
+    const repository = createRepository(db);
+    const agent = await repository.createAgentConnection({
+      name: "Active Agent",
+      baseUrl: "https://active.example.com",
+      authType: "none",
+    });
+    const chat = await repository.createChat({ agentConnectionId: agent.id, title: "Active" });
+    await repository.updateChatSessionState(chat.id, { sessionId: "ses_live", streamIndex: 7 }, "failed");
+
+    await repository.markSessionActive(chat.id, "ses_replaced");
+    expect((await repository.getChat(chat.id))?.status).toBe("failed");
+
+    await repository.markSessionActive(chat.id, "ses_live");
+    const active = await repository.getChat(chat.id);
+    expect(active?.status).toBe("active");
+    expect(active?.sessionState).toEqual({ sessionId: "ses_live", streamIndex: 7 });
+
+    await repository.markSessionEnded(chat.id, "ses_live");
+    await repository.markSessionActive(chat.id, "ses_live");
+    expect((await repository.getChat(chat.id))?.status).toBe("failed");
+  });
+
   it("keeps a displaced create from persisting over the claim that replaced it", async () => {
     const repository = createRepository(testDb.db);
     const agent = await repository.createAgentConnection({
@@ -149,6 +205,32 @@ describe("repository", () => {
     });
     expect(committed?.sessionCreateUnconfirmedAt).toBeNull();
     expect(committed?.sessionEndedAt).toBeNull();
+  });
+
+  it("marks a turn failure only on the chat's live, active session", async () => {
+    const repository = createRepository(db);
+    const agent = await repository.createAgentConnection({
+      name: "Failure Agent",
+      baseUrl: "https://failure.example.com",
+      authType: "none",
+    });
+    const chat = await repository.createChat({ agentConnectionId: agent.id, title: "Failure" });
+    const claim = await repository.claimSessionCreate(chat.id, 60_000);
+    await repository.commitSessionCreate(chat.id, claim!.token, {
+      sessionId: "ses_live",
+      streamIndex: 0,
+    });
+
+    // A late failure about a session the chat has replaced records nothing.
+    await repository.markSessionTurnFailed(chat.id, "ses_replaced");
+    expect((await repository.getChat(chat.id))?.status).toBe("active");
+
+    await repository.markSessionTurnFailed(chat.id, "ses_live");
+    expect((await repository.getChat(chat.id))?.status).toBe("failed");
+
+    await repository.updateChatSessionState(chat.id, { sessionId: "ses_live", streamIndex: 3 }, "completed");
+    await repository.markSessionTurnFailed(chat.id, "ses_live");
+    expect((await repository.getChat(chat.id))?.status).toBe("completed");
   });
 
   it("records the stored session as ended only while the chat still holds it", async () => {

@@ -11,16 +11,16 @@ import { setDbClientForTests } from "@/db/provider";
 import { createRepository } from "@/db/repository";
 import {
   startFakeEveServer,
-  SUPPORTED_EVE_GENERATIONS,
   type FakeEveServer,
 } from "@/eve/fake-eve-server.test-helper";
+import { completedTurn, sessionStarted } from "@/eve/fake-eve-stream.test-helper";
 import { createTestDbHandle, type TestDbHandle } from "@/test/db";
 import {
   setCallerTokenVerifierForTests,
   type CallerTokenVerifier,
 } from "@/identity/server";
 
-describe.each(SUPPORTED_EVE_GENERATIONS)("Eve %s chat flow smoke", (generation) => {
+describe("Eve chat flow smoke", () => {
   let server: FakeEveServer;
   let testDb: TestDbHandle;
 
@@ -28,7 +28,21 @@ describe.each(SUPPORTED_EVE_GENERATIONS)("Eve %s chat flow smoke", (generation) 
     testDb = await createTestDbHandle();
     setDbClientForTests(testDb.db);
     setCallerTokenVerifierForTests(testVerifier);
-    server = await startFakeEveServer({ generation });
+    server = await startFakeEveServer({
+      streamLines: [
+        sessionStarted(),
+        ...completedTurn("Hello from the smoke test", "Hi", {
+          turnId: "turn_1",
+          deliveryId: "delivery_1",
+          runId: "run_1",
+        }),
+        ...completedTurn("Can you continue?", "Sure", {
+          turnId: "turn_2",
+          deliveryId: "delivery_2",
+          runId: "run_2",
+        }),
+      ],
+    });
   });
 
   afterEach(async () => {
@@ -73,12 +87,14 @@ describe.each(SUPPORTED_EVE_GENERATIONS)("Eve %s chat flow smoke", (generation) 
     );
     expect(firstTurn.status).toBe(202);
     const firstStream = await GET_SESSION_OPERATION(
-      new Request(`http://localhost/api/chats/${chatId}/agent/eve/v1/session/ses_1/stream`, {
-        headers: { authorization: "Bearer app-token" },
-      }),
+      new Request(
+        `http://localhost/api/chats/${chatId}/agent/eve/v1/session/ses_1/stream?includeTailIndex=1`,
+        { headers: { authorization: "Bearer app-token" } },
+      ),
       { params: Promise.resolve({ chatId, sessionPath: ["ses_1", "stream"] }) },
     );
-    expect((await firstStream.text()).trim().split("\n")).toHaveLength(3);
+    expect(firstStream.headers.get("x-eve-stream-tail-index")).toBe("8");
+    expect((await firstStream.text()).trim().split("\n")).toHaveLength(9);
 
     const followUp = await POST_SESSION_OPERATION(
       jsonRequest(`http://localhost/api/chats/${chatId}/agent/eve/v1/session/ses_1`, {
@@ -89,21 +105,21 @@ describe.each(SUPPORTED_EVE_GENERATIONS)("Eve %s chat flow smoke", (generation) 
     expect(followUp.status).toBe(202);
     const secondStream = await GET_SESSION_OPERATION(
       new Request(
-        `http://localhost/api/chats/${chatId}/agent/eve/v1/session/ses_1/stream?startIndex=3`,
+        `http://localhost/api/chats/${chatId}/agent/eve/v1/session/ses_1/stream?startIndex=5`,
         { headers: { authorization: "Bearer app-token" } },
       ),
       { params: Promise.resolve({ chatId, sessionPath: ["ses_1", "stream"] }) },
     );
     expect(secondStream.status, JSON.stringify(server.requests)).toBe(200);
-    expect((await secondStream.text()).trim().split("\n")).toHaveLength(3);
+    expect((await secondStream.text()).trim().split("\n")).toHaveLength(4);
 
     expect(server.requests.map((request) => `${request.method} ${request.path}${request.query}`)).toEqual([
       "GET /eve/v1/health",
       "GET /eve/v1/info",
       "POST /eve/v1/session",
-      "GET /eve/v1/session/ses_1/stream?streamControlVersion=1",
+      "GET /eve/v1/session/ses_1/stream?includeTailIndex=1",
       "POST /eve/v1/session/ses_1",
-      "GET /eve/v1/session/ses_1/stream?streamControlVersion=1&startIndex=3",
+      "GET /eve/v1/session/ses_1/stream?startIndex=5",
     ]);
     expect(server.requests[4].body).toEqual({ message: "Can you continue?" });
     for (const request of server.requests.slice(2)) {
@@ -117,11 +133,11 @@ describe.each(SUPPORTED_EVE_GENERATIONS)("Eve %s chat flow smoke", (generation) 
     });
     expect(stored?.sessionState).toEqual({
       sessionId: "ses_1",
-      streamIndex: 6,
+      streamIndex: 9,
     });
-    // Each turn streams three events but persists two: the message.appended
-    // delta is forwarded and counted in the cursor, never stored.
-    await expect(createRepository(testDb.db).listEvents(chatId)).resolves.toHaveLength(4);
+    // One event per fact: the session start, then nine per turn. The second
+    // read overlaps the first, and the overlap is stored once.
+    await expect(createRepository(testDb.db).listEvents(chatId)).resolves.toHaveLength(19);
   });
 });
 

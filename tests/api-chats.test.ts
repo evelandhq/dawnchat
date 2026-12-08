@@ -12,6 +12,11 @@ import {
   type CallerTokenVerifier,
 } from "@/identity/server";
 import { createTestDbHandle, type TestDbHandle } from "@/test/db";
+import {
+  eventsOfLines,
+  replyText,
+  turnSettled,
+} from "@/eve/fake-eve-stream.test-helper";
 
 function postChats(body: unknown): Promise<Response> {
   return POST(
@@ -286,38 +291,6 @@ describe("Chat API", () => {
     });
   });
 
-  it("normalizes a retained Eve v24 snapshot in the chat preview", async () => {
-    const agent = await createAgent();
-    const createdResponse = await postChats({ agentId: agent.id, message: "Start" });
-    const created = (await createdResponse.json()) as { chat: { id: string } };
-    const repository = createRepository(testDb.db);
-    await repository.appendEvent({
-      chatId: created.chat.id,
-      eventIndex: 1,
-      type: "message.appended",
-      payload: {
-        type: "message.appended",
-        data: {
-          messageDelta: "l",
-          messageSoFar: "Partial",
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-    });
-
-    const response = await GET(
-      new Request("http://localhost/api/chats", {
-        headers: { authorization: "Bearer app-user-1" },
-      }),
-    );
-
-    const body = (await response.json()) as {
-      chats: { lastMessage: string | null }[];
-    };
-    expect(body.chats[0]?.lastMessage).toBe("Partial");
-  });
-
   it("previews the newest message text without replaying a long event stream", async () => {
     const agent = await createAgent();
     const createdResponse = await postChats({ agentId: agent.id, message: "Start" });
@@ -376,7 +349,7 @@ describe("Chat API", () => {
     expect(body.chats[0]?.lastMessage).toBe("Answer 39");
   });
 
-  it("keeps a multi-step answer's text joined in the preview", async () => {
+  it("previews a multi-step answer by the turn's final text", async () => {
     const agent = await createAgent();
     const createdResponse = await postChats({ agentId: agent.id, message: "Start" });
     const created = (await createdResponse.json()) as { chat: { id: string } };
@@ -407,7 +380,39 @@ describe("Chat API", () => {
     const body = (await response.json()) as {
       chats: { lastMessage: string | null }[];
     };
-    expect(body.chats[0]?.lastMessage).toBe("First half. Second half.");
+    expect(body.chats[0]?.lastMessage).toBe("Second half.");
+  });
+
+  it("previews every part of a version 27 reply the turn settled", async () => {
+    const agent = await createAgent();
+    const createdResponse = await postChats({ agentId: agent.id, message: "Start" });
+    const created = (await createdResponse.json()) as { chat: { id: string } };
+    const repository = createRepository(testDb.db);
+    const stored = eventsOfLines([
+      replyText("Let me read it.", { partId: "run_1.0" }),
+      replyText("Revenue grew 12%.", { partId: "run_1.1" }),
+      replyText("Costs held flat.", { partId: "run_1.2" }),
+      turnSettled("completed", { reply: ["run_1.1", "run_1.2"] }),
+    ]);
+    for (const [index, event] of stored.entries()) {
+      await repository.appendEvent({
+        chatId: created.chat.id,
+        eventIndex: index + 1,
+        type: event.type,
+        payload: event,
+      });
+    }
+
+    const response = await GET(
+      new Request("http://localhost/api/chats", {
+        headers: { authorization: "Bearer app-user-1" },
+      }),
+    );
+
+    const body = (await response.json()) as {
+      chats: { lastMessage: string | null }[];
+    };
+    expect(body.chats[0]?.lastMessage).toBe("Revenue grew 12%.\n\nCosts held flat.");
   });
 
   it("does not reveal chats across principals or realms", async () => {

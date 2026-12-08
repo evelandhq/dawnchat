@@ -1,35 +1,32 @@
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
-import type { ClientSessionState, MessageStreamEvent } from "eve/client";
+import type { ClientSessionState } from "eve/client";
 
 import { ChatThread, type ChatThreadSummary } from "@/components/chat-thread";
-import type { ChatEvent, PendingInputState } from "@/eve/proxy-contract";
+import { chatHistory } from "@/eve/chat-history";
+import {
+  commit,
+  completedTurn,
+  eventsOfLines,
+  FIXTURE_AT,
+  linePositions,
+  modelStarted,
+  questionOpened,
+  replyText,
+  sessionEnded,
+  sessionStarted,
+  toolCall,
+  turnSettled,
+  userMessage,
+  type StreamLine,
+} from "@/eve/fake-eve-stream.test-helper";
 
 const onTurnFinished = vi.fn();
 
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ refresh: vi.fn() }),
 }));
-
-/** One stream event as an Agent emits it, before Eve stamps `meta` onto it. */
-type UnstampedEvent<TEvent = MessageStreamEvent> = TEvent extends unknown
-  ? Omit<TEvent, "meta">
-  : never;
-
-/**
- * Supported v24 events carry an emission time and sortable id. Fixtures spell
- * the payload; this adds the envelope the reducer deduplicates on.
- */
-function stampEvents(events: readonly UnstampedEvent[]): MessageStreamEvent[] {
-  return events.map(
-    (event, index) =>
-      ({
-        ...event,
-        meta: { at: new Date(index * 1000).toISOString(), id: `evt_${index + 1}` },
-      }) as MessageStreamEvent,
-  );
-}
 
 function chat(overrides: Partial<ChatThreadSummary & { sessionState: ClientSessionState | null }> = {}) {
   return {
@@ -48,51 +45,110 @@ function chat(overrides: Partial<ChatThreadSummary & { sessionState: ClientSessi
   };
 }
 
-const NDJSON_HEADERS = {
-  "content-type": "application/x-ndjson; charset=utf-8",
-  "x-eve-stream-version": "25",
-} as const;
+type ThreadProps = Omit<React.ComponentProps<typeof ChatThread>, "historyMessages"> &
+  Partial<Pick<React.ComponentProps<typeof ChatThread>, "historyMessages">>;
 
-// Default identity for single-delivery fixtures; cross-delivery tests supply their own.
-function wireEvent(event: unknown): unknown {
-  const value = event as { meta?: { deliveryIds?: readonly string[] } };
-  return { ...value, meta: { ...value.meta, deliveryIds: value.meta?.deliveryIds ?? ["delivery_test"] } };
+function Thread({ historyMessages = [], ...props }: ThreadProps): React.ReactElement {
+  return <ChatThread historyMessages={historyMessages} {...props} />;
 }
 
-function ndjson(events: readonly unknown[]): Response {
-  return new Response(`${events.map((event) => JSON.stringify(wireEvent(event))).join("\n")}\n`, {
-    status: 200,
-    headers: NDJSON_HEADERS,
-  });
-}
-
-const EMPTY_PENDING: PendingInputState = { batches: [] };
-
-/** Comfortably past the thread's own watch interval, so a live watch would fire. */
-const CREATE_WATCH_GRACE_MS = 2_500;
-
-/** Ledger fixture: what the proxy says Eve is still parked on. */
-function pendingBatches(
-  ...batches: Array<{
-    requests: Array<{ requestId: string; kind: string }>;
-    answered?: string[];
-  }>
-): PendingInputState {
+/** A stored session: the events the page loads and the cursor that follows them. */
+function stored(lines: readonly StreamLine[], sessionId = "ses_1") {
   return {
-    batches: batches.map((batch, index) => ({
-      eventIndex: index + 1,
-      requests: batch.requests,
-      answered: batch.answered ?? [],
-    })),
+    events: eventsOfLines(lines),
+    sessionState: { sessionId, streamIndex: lines.length },
   };
 }
 
-function pendingInputResponse(state: PendingInputState = EMPTY_PENDING): Response {
-  return Response.json({ pendingInput: state });
+const encoder = new TextEncoder();
+
+function encodeLine(line: StreamLine): Uint8Array {
+  return encoder.encode(`${JSON.stringify(line)}\n`);
 }
 
-const isPendingInputCall = (call: readonly unknown[]): boolean =>
-  String(call[0]).includes("/pending-input");
+function startIndexOf(input: RequestInfo | URL | undefined): number {
+  const match = /[?&]startIndex=(\d+)/.exec(String(input ?? ""));
+  return match ? Number(match[1]) : 0;
+}
+
+function streamHeaders(tailIndex: number): HeadersInit {
+  return {
+    "content-type": "application/x-ndjson; charset=utf-8",
+    "x-eve-stream-format": "ndjson",
+    "x-eve-stream-tail-index": String(tailIndex),
+    "x-eve-stream-version": "27",
+  };
+}
+
+/**
+ * A finished stream read of `lines`, served from the request's start index.
+ * The tail sits just before them, so they arrive as live lines: Eve reports
+ * only turns it saw settle live through `onFinish`.
+ */
+function ndjson(lines: readonly StreamLine[], input?: RequestInfo | URL): Response {
+  return new Response(lines.map((line) => JSON.stringify(line)).join("\n") + (lines.length ? "\n" : ""), {
+    status: 200,
+    headers: streamHeaders(startIndexOf(input) - 1),
+  });
+}
+
+type LiveSession = {
+  /** Serves a stream read: the log from its start index, then every later line. */
+  read: (input: RequestInfo | URL, init?: RequestInit) => Response;
+  append: (lines: readonly StreamLine[]) => void;
+  /** Ends every open read, as Eve does when it closes the stream. */
+  end: () => void;
+};
+
+/**
+ * An Agent's session log, read the way Eve's stream route serves it: each read
+ * starts at its line position and stays open for lines appended later.
+ * Lines are numbered as Eve numbers them. Served lines arrive live, past the tail.
+ */
+function liveSession(initial: readonly StreamLine[] = []): LiveSession {
+  const log: StreamLine[] = [...initial];
+  type Reader = { controller: ReadableStreamDefaultController<Uint8Array>; next: number };
+  const readers = new Set<Reader>();
+  const entryAt = (position: number): number => {
+    const index = linePositions(log).of.findIndex((at) => at >= position);
+    return index < 0 ? log.length : index;
+  };
+  const flush = (reader: Reader) => {
+    while (reader.next < log.length) {
+      reader.controller.enqueue(encodeLine(log[reader.next]!));
+      reader.next += 1;
+    }
+  };
+  return {
+    read(input, init) {
+      const start = startIndexOf(input);
+      let reader!: Reader;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          reader = { controller, next: entryAt(start) };
+        },
+      });
+      readers.add(reader);
+      flush(reader);
+      init?.signal?.addEventListener("abort", () => {
+        if (readers.delete(reader)) reader.controller.error(new DOMException("Aborted", "AbortError"));
+      });
+      return new Response(body, { headers: streamHeaders(start - 1) });
+    },
+    append(lines) {
+      log.push(...lines);
+      for (const reader of readers) flush(reader);
+    },
+    end() {
+      for (const reader of readers) reader.controller.close();
+      readers.clear();
+    },
+  };
+}
+
+function accepted(sessionId = "ses_1", deliveryId = "delivery_1"): Response {
+  return Response.json({ sessionId, deliveryId }, { headers: { "x-eve-session-id": sessionId } });
+}
 
 const isPostCall = (call: readonly unknown[]): boolean =>
   (call[1] as RequestInit | undefined)?.method === "POST";
@@ -100,368 +156,318 @@ const isPostCall = (call: readonly unknown[]): boolean =>
 const isStreamCall = (call: readonly unknown[]): boolean =>
   String(call[0]).includes("/stream");
 
-/**
- * Answers the turn POST and the session stream by request, not call order:
- * Eve 0.70+ opens the stream before it posts the turn.
- */
-function turnFetch(post: () => Response, stream: () => Response) {
+const postBodies = (fetchMock: { mock: { calls: unknown[][] } }): unknown[] =>
+  fetchMock.mock.calls
+    .filter(isPostCall)
+    .map((call) => JSON.parse(String((call[1] as RequestInit).body)));
+
+/** Answers each POST and each stream read by request, not by call order. */
+function turnFetch(
+  post: (input: RequestInfo | URL, init: RequestInit) => Response | Promise<Response>,
+  stream: (input: RequestInfo | URL, init?: RequestInit) => Response | Promise<Response> = (input) =>
+    ndjson([], input),
+) {
   return vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (isPendingInputCall([input])) return pendingInputResponse();
-    if (init?.method === "POST") return post();
-    if (isStreamCall([input])) return stream();
+    if (init?.method === "POST") return post(input, init);
+    if (isStreamCall([input])) return stream(input, init);
     throw new Error(`Unexpected request: ${String(input)}`);
   });
+}
+
+/** A stored session resumes on mount; the composer opens once it has caught up. */
+async function composerReady(): Promise<void> {
+  await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled());
+}
+
+/** Comfortably past the thread's own watch interval, so a live watch would fire. */
+const CREATE_WATCH_GRACE_MS = 2_500;
+
+const challenge =
+  'Bearer realm="eveland", authorization_uri="https://identity.example.com/api/identity/login", project_id="project_support", display_name="Eveland"';
+
+function callSettled(
+  callId: string,
+  output: unknown,
+  { turnId = "turn_1", runId = "run_1" } = {},
+): StreamLine {
+  const scope = { runId, turnId };
+  return commit(
+    { type: "call.started", scope, data: { callId } },
+    { type: "call.settled", scope, data: { callId, outcome: "completed", output } },
+  );
+}
+
+/** The model run ends asking for tools; Eve opens interactions after it. */
+function toolCallsDone({ turnId = "turn_1", runId = "run_1" } = {}): StreamLine {
+  return commit({
+    type: "model.settled",
+    scope: { runId, turnId },
+    data: { runId, outcome: "completed", finishReason: "tool-calls" },
+  });
+}
+
+function turnPaused(interactionIds: readonly string[], turnId = "turn_1"): StreamLine {
+  return commit({
+    type: "turn.paused",
+    scope: { turnId },
+    data: { turnId, awaiting: interactionIds.map((interactionId) => ({ interactionId })) },
+  });
+}
+
+function approvalOpened(
+  interactionId: string,
+  callId: string,
+  prompt: string,
+  options: readonly { id: string; label: string; style?: string }[],
+  { turnId = "turn_1", runId = "run_1" } = {},
+): StreamLine {
+  return commit({
+    type: "interaction.opened",
+    scope: { runId, turnId },
+    data: {
+      interactionId,
+      request: { kind: "approval", prompt, display: "confirmation", options },
+      subject: { callId },
+    },
+  });
+}
+
+const METRIC_OPTIONS = [
+  { id: "subscription", label: "Subscribers" },
+  { id: "gmv_payors", label: "Payors" },
+];
+
+/** A turn parked on the paid-user metric question. */
+function parkedMetricQuestion(): StreamLine[] {
+  return [
+    sessionStarted(),
+    userMessage("Report paid users"),
+    modelStarted(),
+    toolCallsDone(),
+    questionOpened({
+      interactionId: "call_metric",
+      prompt: "Which paid-user metric?",
+      options: METRIC_OPTIONS,
+    }),
+    turnPaused(["call_metric"]),
+  ];
 }
 
 describe("ChatThread with Eve and AI Elements", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     onTurnFinished.mockReset();
     window.sessionStorage.clear();
   });
 
   it("shows the old-deployment guidance and blocks resending an accepted message", async () => {
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (isPendingInputCall([input])) return pendingInputResponse();
-      if (init?.method === "POST") return Response.json({
-        code: "unsupported_eve_version", accepted: true,
-        error: "Upgrade this Agent to Eve 0.52.3 or newer, then start a new chat. This message was already accepted; do not resend it.",
-      }, { status: 409 });
-      throw new Error(`Unexpected request: ${String(input)}`);
-    });
+    const fetchMock = turnFetch(() =>
+      Response.json(
+        {
+          code: "unsupported_eve_version",
+          accepted: true,
+          error:
+            "Upgrade this Agent to Eve 1.9 or newer, then start a new chat. This message was already accepted; do not resend it.",
+        },
+        { status: 409 },
+      ),
+    );
     vi.stubGlobal("fetch", fetchMock);
-    render(<ChatThread chat={chat()} events={[]} pendingInput={EMPTY_PENDING} />);
+    render(<Thread chat={chat()} events={[]} />);
+    await composerReady();
     fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Run the job" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("do not resend"));
     expect(screen.getByLabelText("Message")).toBeDisabled();
-    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1);
   });
 
-  it("renders Eve text, files, reasoning, and completed tool calls from raw events", async () => {
-    const events = stampEvents([
-      {
-        type: "message.received",
-        data: {
-          message: "Read this report",
-          parts: [
-            { type: "text", text: "Read this report" },
-            {
-              type: "file",
-              filename: "1.docx",
-              mediaType:
-                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-              size: 42,
-              url: "https://files.example.com/1.docx",
-            },
-          ],
-          sequence: 1,
-          turnId: "turn_1",
+  it("offers no retry for a first message an old deployment already accepted", async () => {
+    const fetchMock = turnFetch(() =>
+      Response.json(
+        {
+          code: "unsupported_eve_version",
+          accepted: true,
+          error: "Upgrade this Agent to Eve 1.9 or newer. This message was already accepted; do not resend it.",
         },
-      },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 2, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "reasoning.completed",
-        data: {
-          reasoning: "I should inspect the report before answering.",
-          sequence: 3,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "actions.requested",
-        data: {
-          actions: [
-            {
-              kind: "tool-call",
-              callId: "call_1",
-              toolName: "read_report",
-              input: { page: 1 },
-            },
-          ],
-          sequence: 4,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "action.result",
-        data: {
-          result: {
-            kind: "tool-result",
-            callId: "call_1",
-            toolName: "read_report",
-            output: { summary: "Revenue increased." },
-          },
-          status: "completed",
-          sequence: 5,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "message.completed",
-        data: {
-          message: "Revenue increased this quarter.",
-          finishReason: "stop",
-          sequence: 6,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      { type: "turn.completed", data: { sequence: 7, turnId: "turn_1" } },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ]);
-
+        { status: 409 },
+      ),
+    );
+    vi.stubGlobal("fetch", fetchMock);
     render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 8 } })}
-        events={events}
-        pendingInput={EMPTY_PENDING}
+      <Thread
+        chat={chat({ id: "chat_old_deployment_create", sessionState: null })}
+        events={[]}
+        pendingUserMessage="Run the job"
       />,
     );
+
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("do not resend"));
+    expect(screen.queryByRole("button", { name: "Retry message" })).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1);
+  });
+
+  it("renders Eve text, files, reasoning, and completed tool calls from stored events", async () => {
+    vi.stubGlobal("fetch", turnFetch(() => accepted()));
+    const session = stored([
+      sessionStarted(),
+      userMessage([
+        { kind: "text", text: "Read this report" },
+        {
+          kind: "file",
+          filename: "1.docx",
+          mediaType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+          size: 42,
+          url: "https://files.example.com/1.docx",
+        },
+      ]),
+      modelStarted(),
+      commit({
+        type: "content.completed",
+        scope: { runId: "run_1", turnId: "turn_1" },
+        data: {
+          kind: "reasoning",
+          partId: "run_1.0",
+          phase: "narration",
+          runId: "run_1",
+          value: "I should inspect the report before answering.",
+        },
+      }),
+      toolCall({ callId: "call_1", name: "read_report", input: { page: 1 } }),
+      callSettled("call_1", { summary: "Revenue increased." }),
+      replyText("Revenue increased this quarter.", { partId: "run_1.1" }),
+      turnSettled("completed", { reply: ["run_1.1"] }),
+    ]);
+
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
 
     expect(screen.getByText("Read this report")).toBeInTheDocument();
     expect(screen.getByText("1.docx")).toBeInTheDocument();
     const mediaType = screen.getByText(
       "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     );
-    expect(mediaType.parentElement?.parentElement).toHaveClass(
-      "h-auto",
-      "max-w-full",
-      "py-1.5",
-    );
+    expect(mediaType.parentElement?.parentElement).toHaveClass("h-auto", "max-w-full", "py-1.5");
     expect(screen.getByText("Revenue increased this quarter.")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Thought for a few seconds/i }));
     expect(await screen.findByText("I should inspect the report before answering.")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /read_report/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Read report/i }));
     expect(await screen.findByText('"Revenue increased."')).toBeInTheDocument();
   });
 
-  it("renders streamed tool input before Eve validates the action", () => {
-    const events = stampEvents([
-      {
-        type: "message.completed",
-        data: {
-          message: "I will inspect the report.",
-          finishReason: "tool-calls",
-          sequence: 1,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "action.input.appended",
-        data: {
-          callId: "call_1",
-          inputTextDelta: '{"page":1,"section":"reve',
-          sequence: 2,
-          stepIndex: 0,
-          toolName: "read_report",
-          turnId: "turn_1",
-        },
-      },
-    ]);
-
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 2 } })}
-        events={events}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
-
-    expect(screen.getByText("I will inspect the report.")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /read_report/i }));
-    expect(screen.getByText('{"page":1,"section":"reve', { exact: false })).toBeInTheDocument();
-  });
-
-  it("submits a structured HITL option through the Eve continuation route", async () => {
-    const events = stampEvents([
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "actions.requested",
-        data: {
-          actions: [
-            { kind: "tool-call", callId: "call_1", toolName: "delete_record", input: { id: 7 } },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "req_1",
-              kind: "tool-approval",
-              prompt: "Delete record 7?",
-              display: "confirmation",
-              options: [
-                { id: "approve", label: "Allow", style: "primary" },
-                { id: "cancel", label: "Cancel", style: "danger" },
-              ],
-              action: { kind: "tool-call", callId: "call_1", toolName: "delete_record", input: { id: 7 } },
-            },
-          ],
-          sequence: 3,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ]);
-    const resumedEvents = [
-      {
-        type: "action.result",
-        data: {
-          result: { kind: "tool-result", callId: "call_1", toolName: "delete_record", output: { deleted: true } },
-          status: "completed",
-          sequence: 4,
-          stepIndex: 0,
-          turnId: "turn_2",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ];
+  it("renders streamed tool input before Eve validates the call", async () => {
     const fetchMock = turnFetch(
-      () =>
-        new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 200,
-          headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-        }),
-      () => ndjson(resumedEvents),
+      () => accepted(),
+      liveSession([
+        sessionStarted(),
+        userMessage("Inspect the report"),
+        modelStarted(),
+        {
+          progress: {
+            type: "call.input",
+            scope: { runId: "run_1", turnId: "turn_1" },
+            data: {
+              callId: "call_1",
+              kind: "tool",
+              name: "read_report",
+              delta: '{"page":1,"section":"reve',
+            },
+          },
+        },
+      ]).read,
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={events}
-        pendingInput={pendingBatches({
-          requests: [{ requestId: "req_1", kind: "tool-approval" }],
-        })}
-      />,
+    render(<Thread chat={chat({ sessionState: null })} events={[]} />);
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Inspect the report" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    fireEvent.click(await screen.findByRole("button", { name: /Read report/i }));
+    expect(screen.getByText('{"page":1,"section":"reve', { exact: false })).toBeInTheDocument();
+  });
+
+  it("submits a structured approval option through the Eve continuation route", async () => {
+    const session = stored([
+      sessionStarted(),
+      userMessage("Delete record 7"),
+      modelStarted(),
+      toolCall({ callId: "call_1", name: "delete_record", input: { id: 7 } }),
+      toolCallsDone(),
+      approvalOpened("req_1", "call_1", "Delete record 7?", [
+        { id: "approve", label: "Allow", style: "primary" },
+        { id: "cancel", label: "Cancel", style: "danger" },
+      ]),
+      turnPaused(["req_1"]),
+    ]);
+    const fetchMock = turnFetch(
+      () => accepted(),
+      liveSession().read,
     );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
+    await composerReady();
 
     expect(screen.getByText("Delete record 7?")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Allow" }));
 
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter((call) => !isPendingInputCall(call));
-    await waitFor(() => expect(turnCalls()).toHaveLength(2));
-    const post = turnCalls().find(isPostCall);
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    const post = fetchMock.mock.calls.find(isPostCall);
     expect(post?.[0]).toBe("/api/chats/chat_rich/agent/eve/v1/session/ses_1");
-    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
-      inputResponses: [{ requestId: "req_1", optionId: "approve" }],
+    expect(JSON.parse(String(post?.[1]?.body))).toMatchObject({
+      answers: [{ interactionId: "req_1", optionId: "approve" }],
     });
-    expect(turnCalls().find(isStreamCall)?.[0]).toBe(
-      "/api/chats/chat_rich/agent/eve/v1/session/ses_1/stream?streamControlVersion=1&startIndex=4",
+    expect(String(fetchMock.mock.calls.find(isStreamCall)?.[0])).toContain(
+      `startIndex=${session.sessionState.streamIndex}`,
     );
   });
 
   it("holds a multi-question batch until every question is answered", async () => {
-    const events = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_metric",
-              kind: "question",
-              prompt: "Which paid-user metric?",
-              display: "select",
-              options: [
-                { id: "subscription", label: "Subscribers" },
-                {
-                  id: "gmv_payors",
-                  label: "Payors",
-                  description: "Count unique accounts that completed a payment.",
-                },
-              ],
-              action: {
-                kind: "tool-call",
-                callId: "call_metric",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-            {
-              requestId: "call_baseline",
-              kind: "question",
-              prompt: "Which comparison baseline?",
-              display: "select",
-              options: [
-                { id: "full_last_month", label: "Whole last month" },
-                { id: "same_period", label: "Same period last month" },
-              ],
-              action: {
-                kind: "tool-call",
-                callId: "call_baseline",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      { type: "turn.completed", data: { sequence: 3, turnId: "turn_1" } },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
+    const session = stored([
+      sessionStarted(),
+      userMessage("Report paid users"),
+      modelStarted(),
+      toolCallsDone(),
+      questionOpened({
+        interactionId: "call_metric",
+        prompt: "Which paid-user metric?",
+        options: [
+          { id: "subscription", label: "Subscribers" },
+          {
+            id: "gmv_payors",
+            label: "Payors",
+            description: "Count unique accounts that completed a payment.",
+          } as { id: string; label: string },
+        ],
+      }),
+      questionOpened({
+        interactionId: "call_baseline",
+        prompt: "Which comparison baseline?",
+        options: [
+          { id: "full_last_month", label: "Whole last month" },
+          { id: "same_period", label: "Same period last month" },
+        ],
+      }),
+      turnPaused(["call_metric", "call_baseline"]),
     ]);
     const fetchMock = turnFetch(
-      () =>
-        new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 200,
-          headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-        }),
-      () => ndjson([{ type: "session.waiting", data: { wait: "next-user-message" } }]),
+      () => accepted(),
+      liveSession().read,
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 5 } })}
-        events={events}
-        pendingInput={pendingBatches({
-          requests: [
-            { requestId: "call_metric", kind: "question" },
-            { requestId: "call_baseline", kind: "question" },
-          ],
-        })}
-      />,
-    );
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
+    await composerReady();
 
     expect(screen.queryByText("Parameters")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Payors" })).toHaveClass("w-full");
-    expect(
-      screen.getByText("Count unique accounts that completed a payment."),
-    ).toBeInTheDocument();
+    expect(screen.getByText("Count unique accounts that completed a payment.")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Same period last month" }));
     expect(await screen.findByText(/Selected: Same period last month/)).toBeInTheDocument();
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(0);
     // A draft is revisable until the batch goes out.
     expect(screen.getByRole("button", { name: "Same period last month" })).toHaveAttribute(
       "aria-pressed",
@@ -471,485 +477,152 @@ describe("ChatThread with Eve and AI Elements", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Payors" }));
 
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter((call) => !isPendingInputCall(call));
-    await waitFor(() => expect(turnCalls()).toHaveLength(2));
-    expect(JSON.parse(String(turnCalls().find(isPostCall)?.[1]?.body))).toEqual({
-      inputResponses: [
-        { requestId: "call_metric", optionId: "gmv_payors" },
-        { requestId: "call_baseline", optionId: "same_period" },
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    expect(postBodies(fetchMock)[0]).toMatchObject({
+      answers: [
+        { interactionId: "call_metric", optionId: "gmv_payors" },
+        { interactionId: "call_baseline", optionId: "same_period" },
       ],
     });
   });
 
-  it("keeps a rejected batch answerable instead of stranding it", async () => {
-    const events = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_metric",
-              kind: "question",
-              prompt: "Which paid-user metric?",
-              display: "select",
-              options: [
-                { id: "subscription", label: "Subscribers" },
-                { id: "gmv_payors", label: "Payors" },
-              ],
-              action: {
-                kind: "tool-call",
-                callId: "call_metric",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ]);
-    // The store projects the answer before it posts and never rolls that back.
-    // The refetched ledger — where the batch is still open — is what puts the
-    // controls back on screen with the drafts intact.
-    const openBatch = pendingBatches({
-      requests: [{ requestId: "call_metric", kind: "question" }],
-    });
-    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      if (isPendingInputCall([input])) {
-        return pendingInputResponse(openBatch);
-      }
-      return new Response(JSON.stringify({ error: "Unable to reach Eve agent" }), {
-        status: 502,
-        headers: { "content-type": "application/json" },
-      });
-    });
+  it("keeps a rejected answer answerable instead of stranding it", async () => {
+    const session = stored(parkedMetricQuestion());
+    const fetchMock = turnFetch(
+      () => Response.json({ error: "Unable to reach Eve agent" }, { status: 502 }),
+      liveSession().read,
+    );
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={events}
-        pendingInput={openBatch}
-      />,
-    );
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
+    await composerReady();
 
     fireEvent.click(screen.getByRole("button", { name: "Payors" }));
 
     await waitFor(() => expect(screen.getByRole("alert")).toBeInTheDocument());
     expect(await screen.findByRole("button", { name: "Subscribers" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Payors" })).toHaveAttribute(
-      "aria-pressed",
-      "true",
-    );
-    expect(fetchMock.mock.calls.some((call) => isPendingInputCall(call))).toBe(true);
+    expect(screen.getByRole("button", { name: "Payors" })).toHaveAttribute("aria-pressed", "true");
   });
 
-  it("unlocks a chat whose stored stream never recorded the resuming turn", () => {
-    const streamed = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
+  it("replays the option a stored answer picked", async () => {
+    vi.stubGlobal("fetch", turnFetch(() => accepted()));
+    const session = stored([
+      ...parkedMetricQuestion(),
+      commit({
+        type: "interaction.settled",
+        scope: { turnId: "turn_1" },
         data: {
-          requests: [
-            {
-              requestId: "call_metric",
-              kind: "question",
-              prompt: "Which paid-user metric?",
-              display: "select",
-              options: [{ id: "gmv_payors", label: "Payors" }],
-              action: {
-                kind: "tool-call",
-                callId: "call_metric",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
+          interactionId: "call_metric",
+          outcome: "accepted",
+          response: { optionId: "gmv_payors" },
         },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ]);
-    // The proxy stores the answer when it forwards the turn, but the stream is
-    // persisted as the browser reads it — a tab closed on the click records the
-    // answer and never the `turn.started` that resumed the session.
-    const events: ChatEvent[] = [
-      ...streamed,
-      {
-        type: "client.input.responded",
-        data: {
-          createdAt: 1_760_000_000_000,
-          responses: [{ requestId: "call_metric", optionId: "gmv_payors" }],
-        },
-      },
-    ];
-
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={events}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
-
-    expect(screen.getByLabelText("Message")).toBeEnabled();
-  });
-
-  it("keeps a partly answered approval batch answerable across another turn", () => {
-    const events = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_delete",
-              kind: "tool-approval",
-              prompt: "Delete record 7?",
-              display: "confirmation",
-              options: [
-                { id: "approve", label: "Allow", style: "primary" },
-                { id: "cancel", label: "Cancel", style: "danger" },
-              ],
-              action: {
-                kind: "tool-call",
-                callId: "call_delete",
-                toolName: "delete_record",
-                input: { id: 7 },
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-      // Eve re-parks a required batch behind a fresh turn preamble, so
-      // `turn.started` alone cannot mean the approval was resolved.
-      { type: "turn.started", data: { sequence: 3, turnId: "turn_2" } },
-      { type: "turn.completed", data: { sequence: 3, turnId: "turn_2" } },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
+      }),
+      turnSettled("completed"),
     ]);
 
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 6 } })}
-        events={events}
-        pendingInput={pendingBatches({
-          requests: [{ requestId: "call_delete", kind: "tool-approval" }],
-        })}
-      />,
-    );
-
-    expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
-    expect(screen.getByLabelText("Message")).toBeEnabled();
-  });
-
-  it("reopens the composer for a replayed batch Eve is no longer parked on", () => {
-    const events = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_metric",
-              kind: "question",
-              prompt: "Which paid-user metric?",
-              display: "select",
-              options: [{ id: "subscription", label: "Subscribers" }],
-              action: {
-                kind: "tool-call",
-                callId: "call_metric",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      { type: "turn.completed", data: { sequence: 3, turnId: "turn_1" } },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-      // Answering the batch starts a new turn; Eve never marks the question
-      // itself resolved, so the stored part stays `approval-requested`.
-      { type: "turn.started", data: { sequence: 4, turnId: "turn_2" } },
-      {
-        type: "message.completed",
-        data: {
-          message: "Subscribers grew 12%.",
-          finishReason: "stop",
-          sequence: 5,
-          stepIndex: 0,
-          turnId: "turn_2",
-        },
-      },
-      { type: "turn.completed", data: { sequence: 6, turnId: "turn_2" } },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ]);
-
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 10 } })}
-        events={events}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
-
-    expect(screen.getByLabelText("Message")).toBeEnabled();
-    expect(screen.queryByRole("button", { name: "Subscribers" })).not.toBeInTheDocument();
-    // Nothing recorded the answer, so the card must not claim one.
-    expect(screen.getByText("Dismissed")).toBeInTheDocument();
-    expect(screen.queryByText("Responded")).not.toBeInTheDocument();
-  });
-
-  it("replays the option a stored response picked", async () => {
-    const streamed = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_metric",
-              kind: "question",
-              prompt: "Which paid-user metric?",
-              display: "select",
-              options: [
-                { id: "subscription", label: "Subscribers" },
-                { id: "gmv_payors", label: "Payors" },
-              ],
-              action: {
-                kind: "tool-call",
-                callId: "call_metric",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-      { type: "turn.started", data: { sequence: 3, turnId: "turn_2" } },
-    ]);
-    // The proxy records the answer between the parked turn and the one it starts.
-    const events: ChatEvent[] = [
-      ...streamed.slice(0, 4),
-      {
-        type: "client.input.responded",
-        data: {
-          createdAt: 1_760_000_000_000,
-          responses: [{ requestId: "call_metric", optionId: "gmv_payors" }],
-        },
-      },
-      ...streamed.slice(4),
-    ];
-
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 6 } })}
-        events={events}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
-
-    fireEvent.click(screen.getByRole("button", { name: /ask_question/i }));
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
 
     expect(await screen.findByText(/Responded: Payors/)).toBeInTheDocument();
     expect(screen.getByLabelText("Message")).toBeEnabled();
   });
 
-  it("submits freeform HITL text through the same continuation contract", async () => {
-    const events = stampEvents([
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "actions.requested",
-        data: {
-          actions: [
-            { kind: "tool-call", callId: "call_text", toolName: "ask_operator", input: {} },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "req_text",
-              kind: "question",
-              prompt: "What should I tell the operator?",
-              display: "text",
-              allowFreeform: true,
-              action: { kind: "tool-call", callId: "call_text", toolName: "ask_operator", input: {} },
-            },
-          ],
-          sequence: 3,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
+  it("submits freeform text through the same continuation contract", async () => {
+    const session = stored([
+      sessionStarted(),
+      userMessage("Ask the operator"),
+      modelStarted(),
+      toolCallsDone(),
+      questionOpened({
+        interactionId: "req_text",
+        prompt: "What should I tell the operator?",
+        display: "text",
+        allowFreeform: true,
+      }),
+      turnPaused(["req_text"]),
     ]);
     const fetchMock = turnFetch(
-      () =>
-        new Response(
-          JSON.stringify({
-            sessionId: "ses_1",
-          }),
-          { status: 200, headers: { "content-type": "application/json" } },
-        ),
-      () => ndjson([{ type: "session.waiting", data: { wait: "next-user-message" } }]),
+      () => accepted(),
+      liveSession().read,
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={events}
-        pendingInput={pendingBatches({
-          requests: [{ requestId: "req_text", kind: "question" }],
-        })}
-      />,
-    );
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
+    await composerReady();
 
     const response = screen.getByLabelText("Response");
     expect(response.tagName).toBe("TEXTAREA");
     fireEvent.change(response, { target: { value: "Proceed carefully" } });
     fireEvent.keyDown(response, { key: "Enter", shiftKey: true });
-    expect(fetchMock).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(0);
     fireEvent.keyDown(response, { key: "Enter" });
 
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter((call) => !isPendingInputCall(call));
-    await waitFor(() => expect(turnCalls()).toHaveLength(2));
-    expect(JSON.parse(String(turnCalls().find(isPostCall)?.[1]?.body))).toEqual({
-      inputResponses: [{ requestId: "req_text", text: "Proceed carefully" }],
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    expect(postBodies(fetchMock)[0]).toMatchObject({
+      answers: [{ interactionId: "req_text", text: "Proceed carefully" }],
     });
   });
 
   it("renders falsy tool outputs instead of dropping valid results", async () => {
-    const events = stampEvents([
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "actions.requested",
-        data: {
-          actions: [{ kind: "tool-call", callId: "call_count", toolName: "count_rows", input: {} }],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "action.result",
-        data: {
-          result: { kind: "tool-result", callId: "call_count", toolName: "count_rows", output: 0 },
-          status: "completed",
-          sequence: 3,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
+    vi.stubGlobal("fetch", turnFetch(() => accepted()));
+    const session = stored([
+      sessionStarted(),
+      userMessage("How many rows?"),
+      modelStarted(),
+      toolCall({ callId: "call_count", name: "count_rows" }),
+      callSettled("call_count", 0),
+      turnSettled("completed"),
     ]);
 
-    render(<ChatThread chat={chat()} events={events} pendingInput={EMPTY_PENDING} />);
-    fireEvent.click(screen.getByRole("button", { name: /count_rows/i }));
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
+    fireEvent.click(screen.getByRole("button", { name: /Count rows/i }));
 
     expect(await screen.findByText("0")).toBeInTheDocument();
   });
 
   it("sends a persisted pending first message after the chat route mounts", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 200,
-          headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-        }),
-      )
-      .mockResolvedValueOnce(
-        ndjson([
-          {
-            type: "message.received",
-            data: { message: "Hello Eve", sequence: 1, turnId: "turn_1" },
-          },
-          {
-            type: "message.completed",
-            data: {
-              message: "Hello from Eve.",
-              finishReason: "stop",
-              sequence: 2,
-              stepIndex: 0,
-              turnId: "turn_1",
-            },
-          },
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]),
-      );
+    const fetchMock = turnFetch(
+      () => accepted("ses_1", "delivery_1"),
+      (input) => ndjson([sessionStarted(), ...completedTurn("Hello Eve", "Hello from Eve.")], input),
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({ id: "chat_pending", sessionState: null })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage="Hello Eve"
         onTurnFinished={onTurnFinished}
       />,
     );
 
     expect(await screen.findByText("Hello from Eve.")).toBeInTheDocument();
-    expect(fetchMock.mock.calls[0]?.[0]).toBe("/api/chats/chat_pending/agent/eve/v1/session");
-    expect(JSON.parse(String(fetchMock.mock.calls[0]?.[1]?.body))).toEqual({ message: "Hello Eve" });
+    const create = fetchMock.mock.calls.find(isPostCall);
+    expect(create?.[0]).toBe("/api/chats/chat_pending/agent/eve/v1/session");
+    expect(JSON.parse(String(create?.[1]?.body))).toMatchObject({ message: "Hello Eve" });
+    await waitFor(() => expect(onTurnFinished).toHaveBeenCalledTimes(1));
+  });
+
+  it("reports a turn that settled inside the catch-up read", async () => {
+    const lines = [sessionStarted(), ...completedTurn("Hello Eve", "Hello from Eve.")];
+    const fetchMock = turnFetch(
+      () => accepted("ses_1", "delivery_1"),
+      () => new Response(lines.map((line) => `${JSON.stringify(line)}\n`).join(""), {
+        status: 200,
+        headers: streamHeaders(lines.length - 1),
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <Thread
+        chat={chat({ id: "chat_fast_reply", sessionState: null })}
+        events={[]}
+        pendingUserMessage="Hello Eve"
+        onTurnFinished={onTurnFinished}
+      />,
+    );
+
+    expect(await screen.findByText("Hello from Eve.")).toBeInTheDocument();
     await waitFor(() => expect(onTurnFinished).toHaveBeenCalledTimes(1));
   });
 
@@ -963,37 +636,21 @@ describe("ChatThread with Eve and AI Elements", () => {
         mediaType: "text/plain",
       },
     ];
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 200,
-          headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-        }),
-      )
-      .mockResolvedValueOnce(
-        ndjson([{ type: "session.waiting", data: { wait: "next-user-message" } }]),
-      );
+    const fetchMock = turnFetch(() => accepted());
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({ id: "chat_pending_file", sessionState: null })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage={pendingMessage}
       />,
     );
 
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter((call) => !isPendingInputCall(call));
-    await waitFor(() => expect(turnCalls()).toHaveLength(2));
-    expect(turnCalls()[0]?.[0]).toBe(
-      "/api/chats/chat_pending_file/agent/eve/v1/session",
-    );
-    expect(JSON.parse(String(turnCalls()[0]?.[1]?.body))).toEqual({
-      message: pendingMessage,
-    });
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    const create = fetchMock.mock.calls.find(isPostCall);
+    expect(create?.[0]).toBe("/api/chats/chat_pending_file/agent/eve/v1/session");
+    expect(JSON.parse(String(create?.[1]?.body))).toMatchObject({ message: pendingMessage });
   });
 
   it("renders a pending first-message attachment before Eve confirms the turn", async () => {
@@ -1010,60 +667,47 @@ describe("ChatThread with Eve and AI Elements", () => {
     const sessionResponse = new Promise<Response>((resolve) => {
       resolveSession = resolve;
     });
-    const fetchMock = vi
-      .fn()
-      .mockImplementationOnce(() => sessionResponse)
-      .mockResolvedValueOnce(
-        ndjson([
-          {
-            type: "message.received",
-            data: {
-              message: "Review this\n[file: diagram.png (image/png)]",
-              parts: [
-                { type: "text", text: "Review this" },
-                {
-                  type: "file",
-                  filename: "diagram.png",
-                  mediaType: "image/png",
-                  url: "data:image/png;base64,aGVsbG8=",
-                },
-              ],
-              sequence: 1,
-              turnId: "turn_1",
-            },
-          },
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]),
-      );
+    const fetchMock = turnFetch(
+      () => sessionResponse,
+      (input) =>
+        ndjson(
+          [
+            sessionStarted(),
+            userMessage([
+              { kind: "text", text: "Review this" },
+              {
+                kind: "file",
+                filename: "diagram.png",
+                mediaType: "image/png",
+                url: "data:image/png;base64,aGVsbG8=",
+              },
+            ]),
+            modelStarted(),
+            replyText("Looks fine."),
+            turnSettled("completed", { reply: ["run_1.0"] }),
+          ],
+          input,
+        ),
+    );
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({ id: "chat_pending_preview", sessionState: null })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage={pendingMessage}
       />,
     );
 
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter((call) => !isPendingInputCall(call));
-    await waitFor(() => expect(turnCalls()).toHaveLength(1));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
     expect(screen.getByRole("img", { name: "diagram.png" })).toBeInTheDocument();
 
-    resolveSession(
-      new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-        status: 200,
-        headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-      }),
-    );
-    await waitFor(() => expect(turnCalls()).toHaveLength(2));
-    await waitFor(() =>
-      expect(screen.getAllByRole("img", { name: "diagram.png" })).toHaveLength(1),
-    );
+    resolveSession(accepted());
+    expect(await screen.findByText("Looks fine.")).toBeInTheDocument();
+    expect(screen.getAllByRole("img", { name: "diagram.png" })).toHaveLength(1);
   });
 
-  it("converts an attached file into Eve UserContent before sending", async () => {
+  it("converts an attached file into Eve message content before sending", async () => {
     const file = new File(["hello"], "report.txt", { type: "text/plain" });
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:report");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
@@ -1071,39 +715,21 @@ describe("ChatThread with Eve and AI Elements", () => {
       if (String(input) === "blob:report") {
         return new Response("hello", { headers: { "content-type": "text/plain" } });
       }
-      if (init?.method === "POST") {
-        return new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 200,
-          headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-        });
-      }
-      return ndjson([{ type: "session.waiting", data: { wait: "next-user-message" } }]);
+      if (init?.method === "POST") return accepted();
+      return ndjson([], input);
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ id: "chat_file", sessionState: null })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
+    render(<Thread chat={chat({ id: "chat_file", sessionState: null })} events={[]} />);
 
     fireEvent.change(screen.getByLabelText("Upload files"), { target: { files: [file] } });
     fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Review this" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.some(([input, init]) =>
-          String(input).endsWith("/api/chats/chat_file/agent/eve/v1/session") && init?.method === "POST",
-        ),
-      ).toBe(true),
-    );
-    const postCall = fetchMock.mock.calls.find(
-      ([input, init]) => String(input).endsWith("/api/chats/chat_file/agent/eve/v1/session") && init?.method === "POST",
-    );
-    expect(JSON.parse(String(postCall?.[1]?.body))).toEqual({
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    const postCall = fetchMock.mock.calls.find(isPostCall);
+    expect(String(postCall?.[0])).toMatch(/\/api\/chats\/chat_file\/agent\/eve\/v1\/session$/);
+    expect(JSON.parse(String(postCall?.[1]?.body))).toMatchObject({
       message: [
         { type: "text", text: "Review this" },
         {
@@ -1116,205 +742,72 @@ describe("ChatThread with Eve and AI Elements", () => {
     });
   });
 
-  it("cancels the exact durable turn, authenticated like every other request", async () => {
-    // The binding's durable cancel waits for the turn's `turn.started`, POSTs
-    // `{ turnId }` to the
-    // session cancel route under the same auth as sends, and keeps the stream
-    // attached — an unattributed cancel body is no longer possible.
+  it("cancels the running turn, authenticated like every other request", async () => {
     const getAccessToken = vi.fn(async () => "app-token");
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const url = String(input);
-        if (url.includes("/pending-input")) {
-          return pendingInputResponse();
-        }
-        if (url.endsWith("/cancel")) {
-          return Response.json({
-            ok: true,
-            sessionId: "ses_1",
-            status: "accepted",
-          });
-        }
-        if (init?.method === "POST") {
-          return Response.json(
-            { sessionId: "ses_1", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_1" } },
-          );
-        }
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            for (const event of [
-              { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-              {
-                type: "message.appended",
-                data: {
-                  messageDelta: "Working",
-                  sequence: 2,
-                  stepIndex: 0,
-                  turnId: "turn_1",
-                },
-              },
-            ]) {
-              controller.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-            }
-            init?.signal?.addEventListener("abort", () => {
-              controller.error(new DOMException("Aborted", "AbortError"));
-            });
-          },
-        });
-        return new Response(body, {
-          headers: NDJSON_HEADERS,
-        });
-      },
-    );
+    const live = liveSession([
+      sessionStarted(),
+      userMessage("Start a long task", { turnId: "turn_7", deliveryId: "delivery_2" }),
+      modelStarted({ turnId: "turn_7" }),
+    ]);
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      if (String(input).endsWith("/cancel")) {
+        return Response.json({ ok: true, sessionId: "ses_1", deliveryId: "delivery_cancel" });
+      }
+      if (init?.method === "POST") return accepted("ses_1", "delivery_2");
+      return live.read(input, init);
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 0 } })}
+      <Thread
+        chat={chat({ sessionState: null })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         getAccessToken={getAccessToken}
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Start a long task" },
-    });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Start a long task" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     fireEvent.click(await screen.findByRole("button", { name: "Stop generating" }));
 
     await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.some(([input]) => String(input).endsWith("/cancel")),
-      ).toBe(true),
+      expect(fetchMock.mock.calls.some(([input]) => String(input).endsWith("/cancel"))).toBe(true),
     );
-    const cancelCall = fetchMock.mock.calls.find(([input]) =>
-      String(input).endsWith("/cancel"),
-    );
+    const cancelCall = fetchMock.mock.calls.find(([input]) => String(input).endsWith("/cancel"));
     expect(cancelCall?.[1]?.method).toBe("POST");
     const cancelHeaders = new Headers(cancelCall?.[1]?.headers);
     expect(cancelHeaders.get("authorization")).toBe("Bearer app-token");
-    expect(cancelHeaders.get("content-type")).toBe("application/json");
-    expect(JSON.parse(String(cancelCall?.[1]?.body))).toEqual({ turnId: "turn_1" });
-    // Whatever the cancel did server-side, the thread re-reads the ledger.
-    await waitFor(() =>
-      expect(fetchMock.mock.calls.some((call) => isPendingInputCall(call))).toBe(true),
-    );
-  });
-
-  it("names the running turn when stopping, leaving other parks alone", async () => {
-    const getCallerToken = vi.fn().mockResolvedValue("caller-token");
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const url = String(input);
-        if (url.endsWith("/pending-input")) return pendingInputResponse();
-        if (url.endsWith("/cancel")) return Response.json({ ok: true, status: "accepted" });
-        if (!url.includes("/stream")) {
-          return Response.json(
-            { sessionId: "ses_1", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_1" } },
-          );
-        }
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            // The park an earlier turn raised is still open; only `turn_7`
-            // is running, and only its parks may go with it.
-            controller.enqueue(
-              new TextEncoder().encode(
-                `${JSON.stringify(wireEvent({ type: "turn.started", data: { sequence: 1, turnId: "turn_7" } }))}\n`,
-              ),
-            );
-            init?.signal?.addEventListener("abort", () => {
-              controller.error(new DOMException("Aborted", "AbortError"));
-            });
-          },
-        });
-        return new Response(body, {
-          headers: NDJSON_HEADERS,
-        });
-      },
-    );
-    vi.stubGlobal("fetch", fetchMock);
-
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 0 } })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
-        getCallerToken={getCallerToken}
-      />,
-    );
-
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Start a long task" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Stop generating" }));
-
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.some(([input]) => String(input).endsWith("/cancel")),
-      ).toBe(true),
-    );
-    const cancelCall = fetchMock.mock.calls.find(([input]) =>
-      String(input).endsWith("/cancel"),
-    );
     expect(JSON.parse(String(cancelCall?.[1]?.body))).toEqual({ turnId: "turn_7" });
   });
 
   it("retries the original turn with a Caller Token after an Eveland route challenge", async () => {
-    const challenge =
-      'Bearer realm="eveland", authorization_uri="https://identity.example.com/api/identity/login", project_id="project_support", display_name="Eveland"';
     const getAccessToken = vi.fn(async () => "app-token");
     const getCallerToken = vi.fn(async () => "caller-token");
-    const respondToAuthenticationChallenge = vi.fn(
-      async (header: string | null) => {
-        expect(header).toBe(challenge);
-        return "caller-token";
-      },
-    );
+    const respondToAuthenticationChallenge = vi.fn(async (header: string | null) => {
+      expect(header).toBe(challenge);
+      return "caller-token";
+    });
     const seenAuthorization: Array<string | null> = [];
-    const fetchMock = vi.fn(
-      async (_input: RequestInfo | URL, init?: RequestInit) => {
-        if (init?.method === "POST") {
-          const authorization = new Headers(init.headers).get("authorization");
-          seenAuthorization.push(authorization);
-          if (authorization === "Bearer app-token") {
-            return Response.json(
-              {
-                code: "authentication_required",
-                error: "Eveland authentication is required.",
-              },
-              {
-                status: 401,
-                headers: {
-                  "cache-control": "no-store",
-                  "www-authenticate": challenge,
-                },
-              },
-            );
-          }
+    const fetchMock = turnFetch(
+      (_input, init) => {
+        const authorization = new Headers(init.headers).get("authorization");
+        seenAuthorization.push(authorization);
+        if (authorization === "Bearer app-token") {
           return Response.json(
-            { sessionId: "ses_authenticated", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_authenticated" } },
+            { code: "authentication_required", error: "Eveland authentication is required." },
+            { status: 401, headers: { "cache-control": "no-store", "www-authenticate": challenge } },
           );
         }
-        return ndjson([
-          {
-            type: "session.waiting",
-            data: { wait: "next-user-message" },
-          },
-        ]);
+        return accepted("ses_authenticated");
       },
+      (input) => ndjson([sessionStarted(), ...completedTurn("Authenticate me", "Done")], input),
     );
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({ id: "chat_auth", sessionState: null })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage="Authenticate me"
         getAccessToken={getAccessToken}
         getCallerToken={getCallerToken}
@@ -1324,10 +817,7 @@ describe("ChatThread with Eve and AI Elements", () => {
     );
 
     await waitFor(() => expect(seenAuthorization).toHaveLength(2));
-    expect(seenAuthorization).toEqual([
-      "Bearer app-token",
-      "Bearer caller-token",
-    ]);
+    expect(seenAuthorization).toEqual(["Bearer app-token", "Bearer caller-token"]);
     expect(respondToAuthenticationChallenge).toHaveBeenCalledTimes(1);
     expect(getCallerToken).toHaveBeenCalled();
   });
@@ -1335,43 +825,31 @@ describe("ChatThread with Eve and AI Elements", () => {
   it("asks for a re-read when Eveland says the session expired, keeping the draft", async () => {
     const onChatStale = vi.fn();
     const posted: string[] = [];
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (isPendingInputCall([input])) return pendingInputResponse();
-        if (init?.method === "POST") {
-          posted.push(String(input));
-          return Response.json(
-            { code: "session_expired", error: "Session expired", ok: false },
-            { status: 410, headers: { "cache-control": "no-store" } },
-          );
-        }
-        return ndjson([
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
-      },
+    vi.stubGlobal(
+      "fetch",
+      turnFetch((input) => {
+        posted.push(String(input));
+        return Response.json(
+          { code: "session_expired", error: "Session expired", ok: false },
+          { status: 410, headers: { "cache-control": "no-store" } },
+        );
+      }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    const session = stored(
+      [sessionStarted(), ...completedTurn("My dog is Biscuit", "Good name.", { turnId: "turn_0" })],
+      "ses_old",
+    );
 
     render(
-      <ChatThread
-        chat={chat({
-          id: "chat_expired",
-          sessionState: { sessionId: "ses_old", streamIndex: 2 },
-        })}
-        events={stampEvents([
-          {
-            type: "message.received",
-            data: { message: "My dog is Biscuit", sequence: 0, turnId: "turn_0" },
-          },
-        ])}
-        pendingInput={EMPTY_PENDING}
+      <Thread
+        chat={chat({ id: "chat_expired", sessionState: session.sessionState })}
+        events={session.events}
         onChatStale={onChatStale}
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "What is my dog called?" },
-    });
+    await composerReady();
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "What is my dog called?" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
     // The proxy recorded ses_old as over; the re-read hands this thread a
@@ -1388,53 +866,38 @@ describe("ChatThread with Eve and AI Elements", () => {
   it("asks for a re-read when Eve says the session is stranded, keeping the draft", async () => {
     const onChatStale = vi.fn();
     const posted: string[] = [];
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (isPendingInputCall([input])) return pendingInputResponse();
-        if (init?.method === "POST") {
-          posted.push(String(input));
-          return Response.json(
-            {
-              code: "session_stranded",
-              error: "This session is no longer available.",
-              eveVersion: "0.52.2",
-              ok: false,
-            },
-            { status: 409, headers: { "cache-control": "no-store" } },
-          );
-        }
-        return ndjson([
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
-      },
+    vi.stubGlobal(
+      "fetch",
+      turnFetch((input) => {
+        posted.push(String(input));
+        return Response.json(
+          {
+            code: "session_stranded",
+            error: "This session is no longer available.",
+            eveVersion: "1.8.0",
+            ok: false,
+          },
+          { status: 409, headers: { "cache-control": "no-store" } },
+        );
+      }),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    const session = stored(
+      [sessionStarted(), ...completedTurn("My dog is Biscuit", "Good name.", { turnId: "turn_0" })],
+      "ses_old",
+    );
 
     render(
-      <ChatThread
-        chat={chat({
-          id: "chat_stranded",
-          sessionState: { sessionId: "ses_old", streamIndex: 2 },
-        })}
-        events={stampEvents([
-          {
-            type: "message.received",
-            data: { message: "My dog is Biscuit", sequence: 0, turnId: "turn_0" },
-          },
-        ])}
-        pendingInput={EMPTY_PENDING}
+      <Thread
+        chat={chat({ id: "chat_stranded", sessionState: session.sessionState })}
+        events={session.events}
         onChatStale={onChatStale}
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "What is my dog called?" },
-    });
+    await composerReady();
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "What is my dog called?" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
-    // The Agent was rebuilt on another eve version after ses_old started; the
-    // proxy recorded it as over, so the re-read drops it and the next send
-    // creates a replacement session.
     await waitFor(() => expect(onChatStale).toHaveBeenCalled(), { timeout: 5_000 });
     expect(posted).toHaveLength(1);
     expect(posted[0]).toMatch(/\/api\/chats\/chat_stranded\/agent\/eve\/v1\/session\/ses_old$/);
@@ -1442,43 +905,26 @@ describe("ChatThread with Eve and AI Elements", () => {
   });
 
   it("does not repeat the Eveland authentication flow when the Caller Token is rejected", async () => {
-    const challenge =
-      'Bearer realm="eveland", authorization_uri="https://identity.example.com/api/identity/login", project_id="project_support", display_name="Eveland"';
     const respondToAuthenticationChallenge = vi
       .fn<(header: string | null) => Promise<string | null>>()
       .mockResolvedValueOnce("caller-token")
       .mockResolvedValueOnce(null);
     const seenAuthorization: Array<string | null> = [];
-    const fetchMock = vi.fn(
-      async (_input: RequestInfo | URL, init?: RequestInit) => {
-        if (init?.method === "POST") {
-          seenAuthorization.push(
-            new Headers(init.headers).get("authorization"),
-          );
-          return Response.json(
-            {
-              code: "authentication_required",
-              error: "Eveland authentication is required.",
-            },
-            {
-              status: 401,
-              headers: {
-                "cache-control": "no-store",
-                "www-authenticate": challenge,
-              },
-            },
-          );
-        }
-        return ndjson([]);
-      },
+    vi.stubGlobal(
+      "fetch",
+      turnFetch((_input, init) => {
+        seenAuthorization.push(new Headers(init.headers).get("authorization"));
+        return Response.json(
+          { code: "authentication_required", error: "Eveland authentication is required." },
+          { status: 401, headers: { "cache-control": "no-store", "www-authenticate": challenge } },
+        );
+      }),
     );
-    vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({ id: "chat_rejected_caller", sessionState: null })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage="Authenticate me once"
         getAccessToken={async () => "app-token"}
         getCallerToken={async () => "caller-token"}
@@ -1487,35 +933,46 @@ describe("ChatThread with Eve and AI Elements", () => {
     );
 
     await screen.findByRole("alert");
-    expect(seenAuthorization).toEqual([
-      "Bearer app-token",
-      "Bearer caller-token",
-    ]);
+    expect(seenAuthorization).toEqual(["Bearer app-token", "Bearer caller-token"]);
     expect(respondToAuthenticationChallenge).toHaveBeenCalledTimes(1);
     expect(onTurnFinished).not.toHaveBeenCalled();
   });
 
-  it("renders connection authorization challenges without exposing credentials", () => {
-    const events = stampEvents([
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "authorization.required",
+  it("renders connection sign-in requests without exposing credentials", () => {
+    vi.stubGlobal(
+      "fetch",
+      turnFetch(
+        () => accepted(),
+        liveSession().read,
+      ),
+    );
+    const session = stored([
+      sessionStarted(),
+      userMessage("Read my Notion"),
+      modelStarted(),
+      toolCallsDone(),
+      commit({
+        type: "interaction.opened",
+        scope: { runId: "run_1", turnId: "turn_1" },
         data: {
-          name: "notion",
-          description: "Connect Notion to continue.",
-          authorization: {
-            displayName: "Notion",
-            url: "https://auth.example.com/notion",
-            userCode: "ABCD-1234",
+          interactionId: "signin_notion",
+          request: {
+            kind: "sign-in",
+            prompt: "Connect Notion to continue.",
+            signIn: {
+              name: "notion",
+              displayName: "Notion",
+              url: "https://auth.example.com/notion",
+              userCode: "ABCD-1234",
+            },
           },
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
+          subject: { turnId: "turn_1" },
         },
-      },
+      }),
+      turnPaused(["signin_notion"]),
     ]);
 
-    render(<ChatThread chat={chat()} events={events} pendingInput={EMPTY_PENDING} />);
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
 
     expect(screen.getByText("Connect Notion to continue.")).toBeInTheDocument();
     expect(screen.getByText("ABCD-1234")).toBeInTheDocument();
@@ -1525,46 +982,82 @@ describe("ChatThread with Eve and AI Elements", () => {
     );
   });
 
-  it("keeps failed chats retryable while completed chats stay read-only", () => {
-    const { rerender } = render(
-      <ChatThread chat={chat({ status: "failed" })} events={[]} pendingInput={EMPTY_PENDING} />,
-    );
+  it("shows an earlier session's sign-in as ended, without its link", async () => {
+    vi.stubGlobal("fetch", turnFetch(() => accepted(), liveSession().read));
+    const earlier = eventsOfLines([
+      sessionStarted(),
+      userMessage("Read my Notion"),
+      modelStarted(),
+      toolCallsDone(),
+      commit({
+        type: "interaction.opened",
+        scope: { runId: "run_1", turnId: "turn_1" },
+        data: {
+          interactionId: "signin_old",
+          request: {
+            kind: "sign-in",
+            prompt: "Connect Notion to continue.",
+            signIn: { name: "notion", displayName: "Notion", url: "https://auth.example.com/notion" },
+          },
+          subject: { turnId: "turn_1" },
+        },
+      }),
+      turnPaused(["signin_old"]),
+    ]).map((payload, index) => ({
+      id: `evt_${index}`,
+      chatId: "chat_rich",
+      eventIndex: index,
+      sessionId: "ses_old",
+      streamIndex: null,
+      streamLineIndex: null,
+      type: payload.type,
+      payload,
+      createdAt: new Date(FIXTURE_AT),
+    }));
+    const session = stored([sessionStarted(), ...completedTurn("Hi", "Hello")]);
 
-    expect(screen.getByLabelText("Message")).toBeEnabled();
+    render(
+      <Thread
+        chat={chat({ sessionState: session.sessionState })}
+        events={session.events}
+        historyMessages={chatHistory(earlier, "ses_1").messages}
+      />,
+    );
+    await composerReady();
+
+    expect(screen.getByText("Notion authorization ended")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Authorize Notion" })).not.toBeInTheDocument();
+  });
+
+  it("keeps failed chats retryable while completed chats stay read-only", async () => {
+    vi.stubGlobal("fetch", turnFetch(() => accepted()));
+    const { rerender } = render(<Thread chat={chat({ status: "failed" })} events={[]} />);
+
+    await composerReady();
     expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled();
 
-    rerender(
-      <ChatThread chat={chat({ status: "completed" })} events={[]} pendingInput={EMPTY_PENDING} />,
-    );
+    rerender(<Thread chat={chat({ status: "completed" })} events={[]} />);
     expect(screen.getByLabelText("Message")).toBeDisabled();
     expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
   });
 
   it("shows the upstream Eve error id when session creation fails", async () => {
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (isPendingInputCall([input])) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json(
-            {
-              error:
-                "Failed to create the session. Error ID: err_session_create_123",
-              errorId: "err_session_create_123",
-              ok: false,
-            },
-            { status: 500 },
-          );
-        }
-        return ndjson([]);
-      },
+    const fetchMock = turnFetch(() =>
+      Response.json(
+        {
+          error: "Failed to create the session. Error ID: err_session_create_123",
+          errorId: "err_session_create_123",
+          ok: false,
+        },
+        { status: 500 },
+      ),
     );
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({ id: "chat_failed_create", sessionState: null })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage="Start analysis"
       />,
     );
@@ -1574,46 +1067,32 @@ describe("ChatThread with Eve and AI Elements", () => {
     );
     // A 500 leaves the create unproven: the composer stays closed and the
     // first message waits for the user to ask for it again.
-    expect(
-      await screen.findByRole("button", { name: "Retry message" }),
-    ).toBeEnabled();
+    expect(await screen.findByRole("button", { name: "Retry message" })).toBeEnabled();
     expect(screen.getByLabelText("Message")).toBeDisabled();
-    expect(
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST"),
-    ).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1);
   });
 
   it("adopts the session an ambiguous create left behind on an explicit retry", async () => {
     const posts: string[] = [];
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (isPendingInputCall([input])) return pendingInputResponse();
-        if (init?.method === "POST") {
-          posts.push(String(init.body));
-          if (posts.length === 1) {
-            return Response.json(
-              { error: "Failed to create the session.", ok: false },
-              { status: 500 },
-            );
-          }
-          return Response.json(
-            { sessionId: "ses_committed" },
-            { status: 202, headers: { "x-eve-session-id": "ses_committed" } },
-          );
+    const fetchMock = turnFetch(
+      (_input, init) => {
+        posts.push(String(init.body));
+        if (posts.length === 1) {
+          return Response.json({ error: "Failed to create the session.", ok: false }, { status: 500 });
         }
-        return ndjson([
-          { type: "message.completed", data: { message: "Done", finishReason: "stop", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
+        return Response.json(
+          { sessionId: "ses_committed", deliveryId: "delivery_1" },
+          { status: 202, headers: { "x-eve-session-id": "ses_committed" } },
+        );
       },
+      (input) => ndjson([sessionStarted(), ...completedTurn("Run this once", "Done")], input),
     );
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({ id: "chat_adopts_create", sessionState: null })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage="Run this once"
       />,
     );
@@ -1623,44 +1102,28 @@ describe("ChatThread with Eve and AI Elements", () => {
     await waitFor(() => expect(posts).toHaveLength(2));
     expect(JSON.parse(posts[1]!)).toMatchObject({ message: "Run this once" });
     // The adopted session reopens the composer and replays from its start.
-    await waitFor(() =>
-      expect(screen.getByLabelText("Message")).toBeEnabled(),
-    );
-    const streamCall = fetchMock.mock.calls.find(([input, init]) =>
-      init?.method !== "POST" && String(input).includes("ses_committed"),
+    await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled());
+    const streamCall = fetchMock.mock.calls.find(
+      ([input, init]) => init?.method !== "POST" && String(input).includes("ses_committed"),
     );
     // Nothing of the adopted session has been seen, so the replay starts at
-    // its first event — the eve client leaves index 0 implicit.
+    // its first line — the eve client leaves index 0 implicit.
     expect(String(streamCall?.[0])).not.toMatch(/startIndex=[1-9]/);
     expect(await screen.findByText("Done")).toBeInTheDocument();
     expect(posts).toHaveLength(2);
   });
 
   it("waits for an explicit retry when a stored create is still unconfirmed", async () => {
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (isPendingInputCall([input])) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json(
-            { sessionId: "ses_recovered" },
-            {
-              status: 202,
-              headers: { "x-eve-session-id": "ses_recovered" },
-            },
-          );
-        }
-        return ndjson([
-          {
-            type: "session.waiting",
-            data: { wait: "next-user-message" },
-          },
-        ]);
-      },
+    const fetchMock = turnFetch(() =>
+      Response.json(
+        { sessionId: "ses_recovered", deliveryId: "delivery_1" },
+        { status: 202, headers: { "x-eve-session-id": "ses_recovered" } },
+      ),
     );
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({
           id: "chat_ambiguous_create",
           sessionCreateUnconfirmed: true,
@@ -1668,7 +1131,6 @@ describe("ChatThread with Eve and AI Elements", () => {
           status: "failed",
         })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage="Run this once"
       />,
     );
@@ -1676,9 +1138,7 @@ describe("ChatThread with Eve and AI Elements", () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(turnCalls()).toHaveLength(0);
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(0);
     expect(screen.getByRole("alert")).toHaveTextContent(
       "The previous session creation result could not be confirmed.",
     );
@@ -1686,16 +1146,17 @@ describe("ChatThread with Eve and AI Elements", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Retry message" }));
 
-    await waitFor(() => expect(turnCalls()).toHaveLength(1));
-    expect(JSON.parse(String(turnCalls()[0]?.[1]?.body))).toMatchObject({
-      message: "Run this once",
-    });
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    expect(postBodies(fetchMock)[0]).toMatchObject({ message: "Run this once" });
   });
 
-  it("adopts persisted history and pending approvals with a concurrent session", async () => {
-    const fetchMock = vi.fn(async () => {
-      throw new Error("Adopting a stored snapshot must not send a turn");
-    });
+  it("adopts persisted history and open approvals with a concurrent session", async () => {
+    const fetchMock = turnFetch(
+      () => {
+        throw new Error("Adopting a stored snapshot must not send a turn");
+      },
+      liveSession().read,
+    );
     vi.stubGlobal("fetch", fetchMock);
     const before = chat({
       sessionState: null,
@@ -1703,79 +1164,81 @@ describe("ChatThread with Eve and AI Elements", () => {
       sessionCreateUnconfirmed: true,
     });
     const { rerender } = render(
-      <ChatThread chat={before} events={[]} pendingInput={EMPTY_PENDING}
-        pendingUserMessage="First message" />,
+      <Thread chat={before} events={[]} pendingUserMessage="First message" />,
     );
-    const history = stampEvents([
-      {
-        type: "message.completed",
-        data: { message: "Persisted winner response", finishReason: "stop", sequence: 1, stepIndex: 0, turnId: "turn_1" },
-      },
-      {
-        type: "input.requested",
-        data: {
-          requests: [{
-            requestId: "req_winner", kind: "tool-approval", prompt: "Delete record 7?",
-            display: "confirmation", options: [{ id: "approve", label: "Allow" }],
-            action: { kind: "tool-call", callId: "call_1", toolName: "delete_record", input: { id: 7 } },
-          }],
-          sequence: 2, stepIndex: 0, turnId: "turn_1",
-        },
-      },
-      { type: "session.waiting", data: { wait: "next-user-message", continuationToken: "ses_winner" } },
-    ]);
+    const session = stored(
+      [
+        sessionStarted(),
+        userMessage("First message"),
+        modelStarted(),
+        replyText("Persisted winner response"),
+        toolCall({ callId: "call_1", name: "delete_record", input: { id: 7 } }),
+        toolCallsDone(),
+        approvalOpened("req_winner", "call_1", "Delete record 7?", [{ id: "approve", label: "Allow" }]),
+        turnPaused(["req_winner"]),
+      ],
+      "ses_winner",
+    );
     rerender(
-      <ChatThread
-        chat={{ ...before, sessionState: { sessionId: "ses_winner", streamIndex: 3 },
-          sessionCreateInProgress: false, sessionCreateUnconfirmed: false }}
-        events={history}
-        pendingInput={pendingBatches({ requests: [{ requestId: "req_winner", kind: "tool-approval" }] })}
+      <Thread
+        chat={{
+          ...before,
+          sessionState: session.sessionState,
+          sessionCreateInProgress: false,
+          sessionCreateUnconfirmed: false,
+        }}
+        events={session.events}
         pendingUserMessage={null}
       />,
     );
 
     expect(screen.getByText("Persisted winner response")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
-    expect(fetchMock).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled());
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(0);
   });
 
   it("discards the challenged create when adopting its winner but retains Caller authentication", async () => {
     const before = chat({ id: "chat_auth_race", sessionState: null });
     const posts: Array<{ url: string; authorization: string | null; body: unknown }> = [];
-    const history = stampEvents([
-      {
-        type: "message.completed",
-        data: { message: "Winner already handled it", finishReason: "stop", sequence: 1, stepIndex: 0, turnId: "turn_winner" },
-      },
-      { type: "session.waiting", data: { wait: "next-user-message", continuationToken: "ses_winner" } },
-    ]);
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (isPendingInputCall([input])) return pendingInputResponse();
-      if (init?.method === "POST") {
-        posts.push({ url: String(input), authorization: new Headers(init.headers).get("authorization"),
-          body: JSON.parse(String(init.body)) });
-        if (posts.length === 1) {
-          return Response.json({ code: "authentication_required", error: "Authenticate" }, {
-            status: 401, headers: { "www-authenticate": 'Bearer realm="eveland"' },
-          });
-        }
-        if (String(input).endsWith("/session")) {
-          return Response.json({ error: "A session create for this chat is already in progress" }, { status: 409 });
-        }
-        return Response.json({ sessionId: "ses_winner", deliveryId: "delivery_test" });
+    const winner = stored(
+      [
+        sessionStarted(),
+        ...completedTurn("Run this once", "Winner already handled it", { turnId: "turn_winner" }),
+      ],
+      "ses_winner",
+    );
+    const fetchMock = turnFetch((input, init) => {
+      posts.push({
+        url: String(input),
+        authorization: new Headers(init.headers).get("authorization"),
+        body: JSON.parse(String(init.body)),
+      });
+      if (posts.length === 1) {
+        return Response.json(
+          { code: "authentication_required", error: "Authenticate" },
+          { status: 401, headers: { "www-authenticate": 'Bearer realm="eveland"' } },
+        );
       }
-      return ndjson([{ type: "session.waiting", data: { wait: "next-user-message", continuationToken: "ses_winner" } }]);
+      if (String(input).endsWith("/session")) {
+        return Response.json(
+          { error: "A session create for this chat is already in progress" },
+          { status: 409 },
+        );
+      }
+      return accepted("ses_winner", "delivery_next");
     });
     vi.stubGlobal("fetch", fetchMock);
     function Harness(): React.ReactElement {
       const [snapshot, setSnapshot] = React.useState(before);
       return (
-        <ChatThread
-          chat={snapshot} events={snapshot.sessionState ? history : []} pendingInput={EMPTY_PENDING}
+        <Thread
+          chat={snapshot}
+          events={snapshot.sessionState ? winner.events : []}
           pendingUserMessage={snapshot.sessionState ? null : "Run this once"}
-          getAccessToken={async () => "app-token"} getCallerToken={async () => "caller-token"}
+          getAccessToken={async () => "app-token"}
+          getCallerToken={async () => "caller-token"}
           respondToAuthenticationChallenge={async () => "caller-token"}
-          onChatStale={() => setSnapshot({ ...before, sessionState: { sessionId: "ses_winner", streamIndex: 2 } })}
+          onChatStale={() => setSnapshot({ ...before, sessionState: winner.sessionState })}
         />
       );
     }
@@ -1783,7 +1246,9 @@ describe("ChatThread with Eve and AI Elements", () => {
     await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled());
     // Give the deferred authentication retry effect a chance to run after the
     // session-key remount: it must not turn the old create into a continuation.
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 100)); });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    });
     expect(posts).toHaveLength(2);
     expect(posts.every(({ url }) => url.endsWith("/session"))).toBe(true);
     expect(screen.getByText("Winner already handled it")).toBeInTheDocument();
@@ -1791,7 +1256,7 @@ describe("ChatThread with Eve and AI Elements", () => {
     fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Next message" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     await waitFor(() => expect(posts).toHaveLength(3));
-    expect(posts[2]).toEqual({
+    expect(posts[2]).toMatchObject({
       url: "/api/chats/chat_auth_race/agent/eve/v1/session/ses_winner",
       authorization: "Bearer caller-token",
       body: { message: "Next message", turnPolicy: "queue" },
@@ -1801,7 +1266,7 @@ describe("ChatThread with Eve and AI Elements", () => {
   it("adopts the session a create it lost commits after the first re-read", async () => {
     // The chat as the server holds it: another request owns the create claim
     // and has not persisted anything yet.
-    let stored: ChatThreadSummary & { pendingUserMessage: string | null } = {
+    let storedChat: ChatThreadSummary & { pendingUserMessage: string | null } = {
       ...chat({
         id: "chat_deferred_winner",
         sessionCreateInProgress: true,
@@ -1811,31 +1276,22 @@ describe("ChatThread with Eve and AI Elements", () => {
       pendingUserMessage: "Run this once",
     };
     const reads: number[] = [];
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (isPendingInputCall([input])) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json({ error: "conflict", ok: false }, { status: 409 });
-        }
-        return ndjson([
-          { type: "message.completed", data: { message: "Done", finishReason: "stop", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
-      },
+    const fetchMock = turnFetch(
+      () => Response.json({ error: "conflict", ok: false }, { status: 409 }),
+      (input) => ndjson([sessionStarted(), ...completedTurn("Run this once", "Done")], input),
     );
     vi.stubGlobal("fetch", fetchMock);
 
     function Harness(): React.ReactElement {
-      const [snapshot, setSnapshot] = React.useState(stored);
+      const [snapshot, setSnapshot] = React.useState(storedChat);
       return (
-        <ChatThread
+        <Thread
           chat={snapshot}
           events={[]}
-          pendingInput={EMPTY_PENDING}
           pendingUserMessage={snapshot.pendingUserMessage}
           onChatStale={() => {
             reads.push(reads.length);
-            setSnapshot({ ...stored });
+            setSnapshot({ ...storedChat });
           }}
         />
       );
@@ -1846,17 +1302,13 @@ describe("ChatThread with Eve and AI Elements", () => {
     // The winner owns this create, so nothing here sends and nothing here
     // offers a retry that could only conflict with it.
     await waitFor(() => expect(reads.length).toBeGreaterThan(1), { timeout: 4_000 });
-    expect(
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST"),
-    ).toHaveLength(0);
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(0);
     expect(screen.getByLabelText("Message")).toBeDisabled();
-    expect(
-      screen.queryByRole("button", { name: "Retry message" }),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry message" })).not.toBeInTheDocument();
 
     // The winner commits, long after the first re-read went out.
-    stored = {
-      ...stored,
+    storedChat = {
+      ...storedChat,
       pendingUserMessage: null,
       sessionCreateInProgress: false,
       sessionCreateUnconfirmed: false,
@@ -1865,9 +1317,7 @@ describe("ChatThread with Eve and AI Elements", () => {
 
     // Nothing tells this page; the watch has to find it and hand the session
     // to a store that already read its own.
-    await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled(), {
-      timeout: 4_000,
-    });
+    await waitFor(() => expect(screen.getByLabelText("Message")).toBeEnabled(), { timeout: 4_000 });
     const settled = reads.length;
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, CREATE_WATCH_GRACE_MS));
@@ -1875,45 +1325,29 @@ describe("ChatThread with Eve and AI Elements", () => {
     // The claim is gone, so the watch is too.
     expect(reads).toHaveLength(settled);
 
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "And now this" },
-    });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "And now this" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
     // The store read its session at mount, before there was one to read. The
     // adopted session only reaches it as a fresh mount, and this is where the
     // difference shows: the next turn continues ses_winner instead of asking
     // for a second session of its own.
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.filter(([, init]) => init?.method === "POST"),
-      ).toHaveLength(1),
-    );
-    const [sent] = fetchMock.mock.calls.filter(
-      ([, init]) => init?.method === "POST",
-    );
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    const [sent] = fetchMock.mock.calls.filter(isPostCall);
     expect(String(sent?.[0])).toContain("ses_winner");
   }, 15_000);
 
   it("reopens the composer when the Agent refused the create outright", async () => {
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (isPendingInputCall([input])) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json(
-            { sessionId: "ses_composed" },
-            { status: 202, headers: { "x-eve-session-id": "ses_composed" } },
-          );
-        }
-        return ndjson([
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
-      },
+    const fetchMock = turnFetch(() =>
+      Response.json(
+        { sessionId: "ses_composed", deliveryId: "delivery_1" },
+        { status: 202, headers: { "x-eve-session-id": "ses_composed" } },
+      ),
     );
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({
           id: "chat_refused_create",
           sessionCreateUnconfirmed: false,
@@ -1921,7 +1355,6 @@ describe("ChatThread with Eve and AI Elements", () => {
           status: "failed",
         })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage="Run this once"
       />,
     );
@@ -1932,60 +1365,43 @@ describe("ChatThread with Eve and AI Elements", () => {
     // No session can exist, so nothing is resent on its own. The message is
     // still there and still unsent, so the user is told and offered the
     // retry — or edits and sends something else from the open composer.
-    expect(
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST"),
-    ).toHaveLength(0);
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(0);
     expect(screen.getByText("Run this once")).toBeInTheDocument();
     expect(screen.getByLabelText("Message")).toBeEnabled();
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "The Agent did not accept this message.",
-    );
+    expect(screen.getByRole("alert")).toHaveTextContent("The Agent did not accept this message.");
     fireEvent.click(screen.getByRole("button", { name: "Retry message" }));
 
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.filter(([, init]) => init?.method === "POST"),
-      ).toHaveLength(1),
-    );
-    const [sent] = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(JSON.parse(String(sent?.[1]?.body))).toMatchObject({ message: "Run this once" });
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    expect(postBodies(fetchMock)[0]).toMatchObject({ message: "Run this once" });
   });
 
   it("asks for a re-read when Eve says the session is no longer active", async () => {
     const onChatStale = vi.fn();
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (isPendingInputCall([input])) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json(
-            { code: "session_not_active", error: "The session is no longer active." },
-            { status: 409 },
-          );
-        }
-        return ndjson([
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
-      },
+    vi.stubGlobal(
+      "fetch",
+      turnFetch(() =>
+        Response.json(
+          { code: "session_not_active", error: "The session is no longer active." },
+          { status: 409 },
+        ),
+      ),
     );
-    vi.stubGlobal("fetch", fetchMock);
+    const session = stored([sessionStarted(), ...completedTurn("Hi", "Hello")]);
 
     render(
-      <ChatThread
-        chat={chat({ id: "chat_lost_session" })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
+      <Thread
+        chat={chat({ id: "chat_lost_session", sessionState: session.sessionState })}
+        events={session.events}
         onChatStale={onChatStale}
       />,
     );
 
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Still there?" },
-    });
+    await composerReady();
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Still there?" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
 
     // The proxy recorded ses_1 as over; the re-read is how this thread gets
     // a store without it, whose next send creates a session in its place.
-    // Eve's client spends its own activation retries (1.75s) before giving up.
     await waitFor(() => expect(onChatStale).toHaveBeenCalled(), { timeout: 5_000 });
     expect(screen.getByRole("alert")).toHaveTextContent("The session is no longer active.");
     // The draft outlives the store that failed to send it.
@@ -1993,38 +1409,33 @@ describe("ChatThread with Eve and AI Elements", () => {
   });
 
   it("shows the error id when an accepted session fails in the stream", async () => {
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        if (isPendingInputCall([input])) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json(
-            { sessionId: "ses_stream_failed", deliveryId: "delivery_test" },
-            {
-              status: 202,
-              headers: { "x-eve-session-id": "ses_stream_failed" },
-            },
-          );
-        }
-        return ndjson([
-          {
-            type: "session.failed",
-            data: {
-              code: "MODEL_CALL_FAILED",
-              details: { errorId: "err_streamed_session_failure" },
-              message: "Forbidden",
-              sessionId: "ses_stream_failed",
-            },
-          },
-        ]);
-      },
+    const failure = {
+      code: "MODEL_CALL_FAILED",
+      message: "Forbidden",
+      id: "err_streamed_session_failure",
+    };
+    vi.stubGlobal(
+      "fetch",
+      turnFetch(
+        () => accepted("ses_stream_failed"),
+        (input) =>
+          ndjson(
+            [
+              sessionStarted(),
+              userMessage("Start analysis"),
+              modelStarted(),
+              turnSettled("failed", { error: failure }),
+              sessionEnded("failed", failure),
+            ],
+            input,
+          ),
+      ),
     );
-    vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
+      <Thread
         chat={chat({ id: "chat_stream_failed", sessionState: null })}
         events={[]}
-        pendingInput={EMPTY_PENDING}
         pendingUserMessage="Start analysis"
       />,
     );
@@ -2034,420 +1445,251 @@ describe("ChatThread with Eve and AI Elements", () => {
     );
   });
 
-  it("answers each independently parked batch on its own", async () => {
-    const events = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_child_a",
-              kind: "question",
-              prompt: "Child A asks: which region?",
-              display: "select",
-              options: [{ id: "emea", label: "EMEA" }],
-              action: {
-                kind: "tool-call",
-                callId: "call_child_a",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_c1",
-        },
-      },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_child_b",
-              kind: "question",
-              prompt: "Child B asks: which quarter?",
-              display: "select",
-              options: [{ id: "q3", label: "Q3" }],
-              action: {
-                kind: "tool-call",
-                callId: "call_child_b",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 3,
-          stepIndex: 0,
-          turnId: "turn_c2",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
+  it("asks for a re-read when the live session ends", async () => {
+    const onChatStale = vi.fn();
+    const live = liveSession([sessionStarted(), userMessage("Wrap up"), modelStarted()]);
+    vi.stubGlobal("fetch", turnFetch(() => accepted(), live.read));
+
+    render(
+      <Thread
+        chat={chat({ id: "chat_session_ends", sessionState: null })}
+        events={[]}
+        onChatStale={onChatStale}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Wrap up" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByRole("button", { name: "Stop generating" });
+    expect(onChatStale).not.toHaveBeenCalled();
+
+    live.append([
+      commit(...turnSettled("completed").facts, ...sessionEnded("completed").facts),
     ]);
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (isPendingInputCall([input])) {
-        // The proxy settled batch A at the accepted POST; B is still parked.
-        return pendingInputResponse(
-          pendingBatches({ requests: [{ requestId: "call_child_b", kind: "question" }] }),
-        );
-      }
-      if (init?.method === "POST") {
-        return new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 200,
-          headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-        });
-      }
-      return ndjson([{ type: "session.waiting", data: { wait: "next-user-message" } }]);
-    });
+
+    await waitFor(() => expect(onChatStale).toHaveBeenCalledTimes(1));
+    live.end();
+  });
+
+  it("sends no queued message into a session that ended in the same line", async () => {
+    const onChatStale = vi.fn();
+    const live = liveSession([sessionStarted(), userMessage("Wrap up"), modelStarted()]);
+    const fetchMock = turnFetch(() => accepted(), live.read);
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 5 } })}
-        events={events}
-        pendingInput={pendingBatches(
-          { requests: [{ requestId: "call_child_a", kind: "question" }] },
-          { requests: [{ requestId: "call_child_b", kind: "question" }] },
-        )}
+      <Thread
+        chat={chat({ id: "chat_session_ends_queue", sessionState: null })}
+        events={[]}
+        onChatStale={onChatStale}
       />,
     );
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Wrap up" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByRole("button", { name: "Stop generating" });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "One more thing" } });
+    fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
+    await screen.findByRole("list", { name: "Queued messages" });
 
-    fireEvent.click(screen.getByRole("button", { name: "EMEA" }));
-
-    // Batch A goes out alone; batch B is a separate park and stays answerable.
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.some(
-          (call) => !isPendingInputCall(call) && call[1]?.method === "POST",
-        ),
-      ).toBe(true),
-    );
-    const post = fetchMock.mock.calls.find(
-      (call) => !isPendingInputCall(call) && call[1]?.method === "POST",
-    );
-    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
-      inputResponses: [{ requestId: "call_child_a", optionId: "emea" }],
-    });
-    expect(screen.getByRole("button", { name: "Q3" })).toBeEnabled();
-  });
-
-  it("keeps the composer open while only dismissable questions are parked", () => {
-    const events = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_metric",
-              kind: "question",
-              prompt: "Which paid-user metric?",
-              display: "select",
-              options: [{ id: "subscription", label: "Subscribers" }],
-              action: {
-                kind: "tool-call",
-                callId: "call_metric",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
+    live.append([
+      commit(...turnSettled("completed").facts, ...sessionEnded("completed").facts),
     ]);
 
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={events}
-        pendingInput={pendingBatches({
-          requests: [{ requestId: "call_metric", kind: "question" }],
-        })}
-      />,
+    await waitFor(() => expect(onChatStale).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1);
+    expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent(
+      "One more thing",
     );
-
-    // A plain message is Eve's own dismiss gesture for a question batch, so
-    // the composer must not lock; the option stays clickable alongside it.
-    expect(screen.getByLabelText("Message")).toBeEnabled();
-    expect(screen.getByRole("button", { name: "Subscribers" })).toBeEnabled();
+    live.end();
   });
 
-  it("keeps the composer available beside an open approval", () => {
-    const parkedApproval =
-      stampEvents([
-        {
-          type: "session.started",
-          data: { runtime: { agentId: "agt_1", eveVersion: "0.49.3" } },
-        },
-        { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-        {
-          type: "input.requested",
-          data: {
-            requests: [
-              {
-                requestId: "req_1",
-                kind: "tool-approval",
-                prompt: "Delete record 7?",
-                display: "confirmation",
-                options: [
-                  { id: "approve", label: "Allow", style: "primary" },
-                  { id: "cancel", label: "Cancel", style: "danger" },
-                ],
-                action: {
-                  kind: "tool-call",
-                  callId: "call_1",
-                  toolName: "delete_record",
-                  input: { id: 7 },
-                },
-              },
-            ],
-            sequence: 2,
-            stepIndex: 0,
-            turnId: "turn_1",
-          },
-        },
-        {
-          type: "session.waiting",
-          data: { wait: "next-user-message", continuationToken: "ses_1" },
-        },
-      ]);
-    const parked = pendingBatches({
-      requests: [{ requestId: "req_1", kind: "tool-approval" }],
-    });
+  it("asks for one re-read when the catch-up read finds the session ended", async () => {
+    const onChatStale = vi.fn();
+    const session = stored([sessionStarted(), ...completedTurn("Hi", "Hello")]);
+    // The end is inside the catch-up read: the tail names its line.
+    const catchUp = () =>
+      new Response(`${JSON.stringify(sessionEnded("completed"))}\n`, {
+        headers: streamHeaders(session.sessionState.streamIndex),
+      });
+    vi.stubGlobal("fetch", turnFetch(() => accepted(), catchUp));
 
     render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={parkedApproval}
-        pendingInput={parked}
+      <Thread
+        chat={chat({ id: "chat_ended_offline", sessionState: session.sessionState })}
+        events={session.events}
+        onChatStale={onChatStale}
       />,
     );
+
+    await waitFor(() => expect(onChatStale).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    });
+    expect(onChatStale).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends a plain message straight to a turn paused on a question", async () => {
+    const fetchMock = turnFetch(() => accepted("ses_1", "delivery_2"), liveSession().read);
+    vi.stubGlobal("fetch", fetchMock);
+    const session = stored(parkedMetricQuestion());
+
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
+    await composerReady();
+
+    // A plain message is Eve's own dismiss gesture for a question, so the
+    // composer must not lock; the option stays clickable alongside it.
+    await composerReady();
+    expect(screen.getByRole("button", { name: "Subscribers" })).toBeEnabled();
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Skip that, use revenue" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    expect(postBodies(fetchMock)[0]).toMatchObject({
+      message: "Skip that, use revenue",
+      turnPolicy: "queue",
+    });
+    expect(screen.queryByRole("list", { name: "Queued messages" })).not.toBeInTheDocument();
+  });
+
+  it("shows an earlier session's open approval without live controls", async () => {
+    const fetchMock = turnFetch(() => accepted(), liveSession().read);
+    vi.stubGlobal("fetch", fetchMock);
+    const earlier = eventsOfLines([
+      sessionStarted(),
+      userMessage("Delete record 7"),
+      modelStarted(),
+      toolCall({ callId: "call_1", name: "delete_record", input: { id: 7 } }),
+      toolCallsDone(),
+      approvalOpened("req_old", "call_1", "Delete record 7?", [{ id: "approve", label: "Allow" }]),
+      turnPaused(["req_old"]),
+    ]).map((payload, index) => ({
+      id: `evt_${index}`,
+      chatId: "chat_rich",
+      eventIndex: index,
+      sessionId: "ses_old",
+      streamIndex: null,
+      streamLineIndex: null,
+      type: payload.type,
+      payload,
+      createdAt: new Date(FIXTURE_AT),
+    }));
+    const session = stored([sessionStarted(), ...completedTurn("Hi", "Hello")]);
+
+    render(
+      <Thread
+        chat={chat({ sessionState: session.sessionState })}
+        events={session.events}
+        historyMessages={chatHistory(earlier, "ses_1").messages}
+      />,
+    );
+    await composerReady();
+
+    expect(screen.getByText("Delete record 7?")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Allow" })).toBeDisabled();
+  });
+
+  it("keeps the composer available beside an open approval", async () => {
+    vi.stubGlobal(
+      "fetch",
+      turnFetch(
+        () => accepted(),
+        liveSession().read,
+      ),
+    );
+    const session = stored([
+      sessionStarted(),
+      userMessage("Delete record 7"),
+      modelStarted(),
+      toolCall({ callId: "call_1", name: "delete_record", input: { id: 7 } }),
+      toolCallsDone(),
+      approvalOpened("req_1", "call_1", "Delete record 7?", [
+        { id: "approve", label: "Allow", style: "primary" },
+        { id: "cancel", label: "Cancel", style: "danger" },
+      ]),
+      turnPaused(["req_1"]),
+    ]);
+
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
+    await composerReady();
     expect(screen.getByLabelText("Message")).toBeEnabled();
     expect(screen.getByRole("button", { name: "Allow" })).toBeEnabled();
   });
 
   it("asks for the queue turn policy for an ordinary turn", async () => {
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-        status: 200,
-        headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-      }),
-    );
+    const fetchMock = turnFetch(() => accepted());
     vi.stubGlobal("fetch", fetchMock);
+    const session = stored([sessionStarted(), ...completedTurn("Hi", "Hello")]);
 
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
 
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "One more thing" },
-    });
+    await composerReady();
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "One more thing" } });
     fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
 
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter((call) => !isPendingInputCall(call));
-    await waitFor(() => expect(turnCalls().some(isPostCall)).toBe(true));
+    await waitFor(() => expect(fetchMock.mock.calls.some(isPostCall)).toBe(true));
     // The default steer policy would otherwise replace the running turn.
-    expect(JSON.parse(String(turnCalls().find(isPostCall)?.[1]?.body))).toMatchObject({
-      turnPolicy: "queue",
-    });
+    expect(postBodies(fetchMock)[0]).toMatchObject({ turnPolicy: "queue" });
   });
 
   it("queues a message above the composer during a running turn and lets the user delete it", async () => {
-    let streamController!: ReadableStreamDefaultController<Uint8Array>;
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const url = String(input);
-        if (url.includes("/pending-input")) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json(
-            { sessionId: "ses_1", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_1" } },
-          );
-        }
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            streamController = controller;
-            for (const event of [
-              {
-                type: "message.received",
-                data: {
-                  message: "Start a long task",
-                  sequence: 1,
-                  turnId: "turn_1",
-                },
-              },
-              { type: "turn.started", data: { sequence: 2, turnId: "turn_1" } },
-              {
-                type: "message.appended",
-                data: {
-                  messageDelta: "Working",
-                  sequence: 3,
-                  stepIndex: 0,
-                  turnId: "turn_1",
-                },
-              },
-            ]) {
-              controller.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-            }
-          },
-        });
-        return new Response(body, {
-          headers: NDJSON_HEADERS,
-        });
-      },
-    );
+    const live = liveSession([sessionStarted(), userMessage("Start a long task"), modelStarted()]);
+    const fetchMock = turnFetch(() => accepted(), live.read);
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ id: "chat_queue_delete" })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
+    render(<Thread chat={chat({ id: "chat_queue_delete", sessionState: null })} events={[]} />);
 
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Start a long task" },
-    });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Start a long task" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     await screen.findByRole("button", { name: "Stop generating" });
 
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Use the newer requirements" },
-    });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Use the newer requirements" } });
     expect(screen.queryByRole("button", { name: "Stop generating" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Queue message" }));
 
     expect(await screen.findByRole("list", { name: "Queued messages" })).toHaveTextContent(
       "Use the newer requirements",
     );
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(turnCalls()).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1);
 
     fireEvent.click(
-      screen.getByRole("button", {
-        name: 'Delete queued message "Use the newer requirements"',
-      }),
+      screen.getByRole("button", { name: 'Delete queued message "Use the newer requirements"' }),
     );
     expect(screen.queryByRole("list", { name: "Queued messages" })).not.toBeInTheDocument();
-    expect(turnCalls()).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1);
 
-    streamController.close();
+    live.end();
   });
 
-  it("answers a question a held turn asked without waiting for the turn to end", async () => {
-    let postNumber = 0;
-    let answered!: () => void;
-    const answer = new Promise<void>((resolve) => {
-      answered = resolve;
-    });
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        // The proxy's ledger records the question as open until it is answered.
-        if (isPendingInputCall([input])) {
-          return pendingInputResponse(
-            postNumber < 2
-              ? pendingBatches({ requests: [{ requestId: "call_metric", kind: "question" }] })
-              : EMPTY_PENDING,
-          );
-        }
-        if (init?.method === "POST") {
-          postNumber += 1;
-          if (postNumber === 2) answered();
-          return Response.json(
-            { sessionId: "ses_1", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_1" } },
-          );
-        }
-        if (String(input).includes("startIndex=")) {
-          // Eve holds the resumed stream open until the answer lets the turn go on.
-          const resumed = [
-            {
-              type: "input.resolved",
+  it("answers a question a running turn asked without waiting for the turn to end", async () => {
+    const live = liveSession(parkedMetricQuestion());
+    let posts = 0;
+    const fetchMock = turnFetch(
+      () => {
+        posts += 1;
+        if (posts === 2) {
+          // The answer lets the turn go on.
+          live.append([
+            commit({
+              type: "interaction.settled",
+              scope: { turnId: "turn_1" },
               data: {
-                resolutions: [
-                  { requestId: "call_metric", response: { requestId: "call_metric", optionId: "gmv_payors" } },
-                ],
-                sequence: 7,
-                turnId: "turn_1",
+                interactionId: "call_metric",
+                outcome: "accepted",
+                response: { optionId: "gmv_payors" },
               },
-            },
-            { type: "turn.completed", data: { sequence: 8, turnId: "turn_1" } },
-            { type: "session.waiting", data: { wait: "next-user-message" } },
-          ];
-          const body = new ReadableStream<Uint8Array>({
-            async start(controller) {
-              await answer;
-              for (const event of resumed) {
-                controller.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-              }
-              controller.close();
-            },
-          });
-          return new Response(body, { headers: NDJSON_HEADERS });
+            }),
+            turnSettled("completed"),
+          ]);
         }
-        return ndjson([
-          { type: "message.received", data: { message: "Report paid users", sequence: 1, turnId: "turn_1" } },
-          { type: "turn.started", data: { sequence: 2, turnId: "turn_1" } },
-          { type: "step.started", data: { modelId: "fake/model", sequence: 3, stepIndex: 0, turnId: "turn_1" } },
-          {
-            type: "actions.requested",
-            data: {
-              actions: [{ kind: "tool-call", callId: "call_metric", toolName: "ask_question", input: {} }],
-              sequence: 4,
-              stepIndex: 0,
-              turnId: "turn_1",
-            },
-          },
-          {
-            type: "input.requested",
-            data: {
-              requests: [
-                {
-                  requestId: "call_metric",
-                  kind: "question",
-                  prompt: "Which paid-user metric?",
-                  display: "select",
-                  options: [
-                    { id: "subscription", label: "Subscribers" },
-                    { id: "gmv_payors", label: "Payors" },
-                  ],
-                  action: { kind: "tool-call", callId: "call_metric", toolName: "ask_question", input: {} },
-                },
-              ],
-              sequence: 5,
-              stepIndex: 0,
-              turnId: "turn_1",
-            },
-          },
-          { type: "turn.waiting", data: { on: "input", sequence: 6, turnId: "turn_1" } },
-        ]);
+        return accepted();
       },
+      live.read,
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread chat={chat({ id: "chat_held_turn" })} events={[]} pendingInput={EMPTY_PENDING} />,
-    );
+    render(<Thread chat={chat({ id: "chat_held_turn", sessionState: null })} events={[]} />);
 
     fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Report paid users" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
@@ -2456,171 +1698,129 @@ describe("ChatThread with Eve and AI Elements", () => {
     await waitFor(() => expect(payors).toBeEnabled());
     fireEvent.click(payors);
 
-    await waitFor(() => expect(postNumber).toBe(2));
-    const answerCall = fetchMock.mock.calls.filter(isPostCall)[1];
-    expect(JSON.parse(String(answerCall?.[1]?.body))).toMatchObject({
-      inputResponses: [{ requestId: "call_metric", optionId: "gmv_payors" }],
+    await waitFor(() => expect(posts).toBe(2));
+    expect(postBodies(fetchMock)[1]).toMatchObject({
+      answers: [{ interactionId: "call_metric", optionId: "gmv_payors" }],
     });
     expect(await screen.findByText(/Responded: Payors/)).toBeInTheDocument();
   });
 
   it("steers a queued message into the running turn immediately", async () => {
-    let streamController!: ReadableStreamDefaultController<Uint8Array>;
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const url = String(input);
-        if (url.includes("/pending-input")) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json(
-            { sessionId: "ses_1", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_1" } },
-          );
-        }
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            streamController = controller;
-            for (const event of [
-              {
-                type: "message.received",
-                data: { message: "Start", sequence: 1, turnId: "turn_1" },
-              },
-              { type: "turn.started", data: { sequence: 2, turnId: "turn_1" } },
-            ]) {
-              controller.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-            }
-          },
-        });
-        return new Response(body, {
-          headers: NDJSON_HEADERS,
-        });
-      },
-    );
+    const live = liveSession([sessionStarted(), userMessage("Start"), modelStarted()]);
+    const fetchMock = turnFetch(() => accepted(), live.read);
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ id: "chat_steer_now" })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
+    render(<Thread chat={chat({ id: "chat_steer_now", sessionState: null })} events={[]} />);
 
     fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Start" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     await screen.findByText("Start");
     await screen.findByRole("button", { name: "Stop generating" });
 
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Change direction now" },
-    });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Change direction now" } });
     fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
     fireEvent.click(
-      await screen.findByRole("button", {
-        name: 'Steer now with "Change direction now"',
-      }),
+      await screen.findByRole("button", { name: 'Steer now with "Change direction now"' }),
     );
 
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    await waitFor(() => expect(turnCalls()).toHaveLength(2));
-    expect(JSON.parse(String(turnCalls()[1]?.[1]?.body))).toMatchObject({
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(2));
+    expect(postBodies(fetchMock)[1]).toMatchObject({
       message: "Change direction now",
       turnPolicy: "steer",
     });
     expect(
-      screen.queryByRole("button", {
-        name: 'Delete queued message "Change direction now"',
-      }),
+      screen.queryByRole("button", { name: 'Delete queued message "Change direction now"' }),
     ).not.toBeInTheDocument();
 
-    for (const event of [
-      { type: "turn.cancelled", data: { sequence: 3, turnId: "turn_1" } },
-      {
-        type: "message.received",
-        data: { message: "Change direction now", sequence: 4, turnId: "turn_2" },
-      },
-      { type: "turn.started", data: { sequence: 5, turnId: "turn_2" } },
-      { type: "turn.completed", data: { sequence: 6, turnId: "turn_2" } },
-      { type: "session.waiting", data: { wait: "next-user-message" } },
-    ]) {
-      streamController.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-    }
-    streamController.close();
+    live.append([
+      turnSettled("cancelled"),
+      ...completedTurn("Change direction now", "Changed.", {
+        turnId: "turn_2",
+        deliveryId: "delivery_2",
+        runId: "run_2",
+      }),
+    ]);
+    live.end();
+  });
+
+  it("keeps a sent queued row until Eve consumes the delivery it was sent as", async () => {
+    const live = liveSession([sessionStarted(), userMessage("Start"), modelStarted()]);
+    let posts = 0;
+    const fetchMock = turnFetch(() => {
+      posts += 1;
+      return accepted("ses_1", `delivery_${posts}`);
+    }, live.read);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<Thread chat={chat({ id: "chat_steer_receipt", sessionState: null })} events={[]} />);
+
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Start" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByRole("button", { name: "Stop generating" });
+
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Change direction now" } });
+    fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
+    fireEvent.click(
+      await screen.findByRole("button", { name: 'Steer now with "Change direction now"' }),
+    );
+    await waitFor(() => expect(posts).toBe(2));
+
+    // The running turn settling and another delivery with the same text say
+    // nothing about this row's own delivery.
+    live.append([
+      turnSettled("completed"),
+      userMessage("Change direction now", { turnId: "turn_other", deliveryId: "delivery_other" }),
+    ]);
+    await screen.findByText("Change direction now", { selector: "p" });
+    expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent(
+      "Change direction now",
+    );
+
+    live.append([userMessage("Change direction now", { turnId: "turn_2", deliveryId: "delivery_2" })]);
+    await waitFor(() =>
+      expect(screen.queryByRole("list", { name: "Queued messages" })).not.toBeInTheDocument(),
+    );
+    live.end();
   });
 
   it("retries an authenticated Steer without losing its queued row", async () => {
-    const challenge =
-      'Bearer realm="eveland", authorization_uri="https://identity.example.com/api/identity/login", project_id="project_support", display_name="Eveland"';
     const respondToAuthenticationChallenge = vi.fn(async () => "caller-token");
     const seenAuthorization: Array<string | null> = [];
-    let postNumber = 0;
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const url = String(input);
-        if (url.includes("/pending-input")) return pendingInputResponse();
-        if (init?.method === "POST") {
-          postNumber += 1;
-          seenAuthorization.push(new Headers(init.headers).get("authorization"));
-          if (postNumber === 2) {
-            return Response.json(
-              {
-                code: "authentication_required",
-                error: "Eveland authentication is required.",
-              },
-              {
-                status: 401,
-                headers: { "www-authenticate": challenge },
-              },
-            );
-          }
-          return Response.json(
-            { sessionId: "ses_1", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_1" } },
-          );
-        }
-        // Eve opens each stream just before its POST, so the retry's stream
-        // arrives after the challenged second POST.
-        if (postNumber < 2) {
-          const body = new ReadableStream<Uint8Array>({
-            start(controller) {
-              for (const event of [
-                {
-                  type: "message.received",
-                  data: { message: "Start", sequence: 1, turnId: "turn_1" },
-                },
-                { type: "turn.started", data: { sequence: 2, turnId: "turn_1" } },
-              ]) {
-                controller.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-              }
-              init?.signal?.addEventListener("abort", () => {
-                controller.error(new DOMException("Aborted", "AbortError"));
-              });
-            },
-          });
-          return new Response(body, {
-            headers: NDJSON_HEADERS,
-          });
-        }
-        return ndjson([
-          {
-            type: "message.received",
-            data: { message: "Authenticated steer", sequence: 10, turnId: "turn_2" },
-          },
-          { type: "turn.started", data: { sequence: 11, turnId: "turn_2" } },
-          { type: "turn.completed", data: { sequence: 12, turnId: "turn_2" } },
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
-      },
-    );
+    const live = liveSession([sessionStarted(), userMessage("Start"), modelStarted()]);
+    const fetchMock = turnFetch((_input, init) => {
+      seenAuthorization.push(new Headers(init.headers).get("authorization"));
+      if (seenAuthorization.length === 2) {
+        // The challenged Steer never reached Eve; the first turn runs on.
+        setTimeout(() => live.append([turnSettled("completed")]), 50);
+        return Response.json(
+          { code: "authentication_required", error: "Eveland authentication is required." },
+          { status: 401, headers: { "www-authenticate": challenge } },
+        );
+      }
+      if (seenAuthorization.length === 3) {
+        setTimeout(
+          () =>
+            live.append(
+              completedTurn("Authenticated steer", "Steered.", {
+                turnId: "turn_2",
+                deliveryId: "delivery_2",
+                runId: "run_2",
+              }),
+            ),
+          0,
+        );
+        return accepted("ses_1", "delivery_2");
+      }
+      return accepted();
+    }, live.read);
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <ChatThread
-        chat={chat({ id: "chat_authenticated_steer" })}
+      <Thread
+        chat={chat({ id: "chat_authenticated_steer", sessionState: null })}
         events={[]}
         getAccessToken={async () => "app-token"}
         getCallerToken={async () => "caller-token"}
-        pendingInput={EMPTY_PENDING}
         respondToAuthenticationChallenge={respondToAuthenticationChallenge}
       />,
     );
@@ -2629,29 +1829,16 @@ describe("ChatThread with Eve and AI Elements", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     await screen.findByText("Start");
     await screen.findByRole("button", { name: "Stop generating" });
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Authenticated steer" },
-    });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Authenticated steer" } });
     fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
     fireEvent.click(
-      await screen.findByRole("button", {
-        name: 'Steer now with "Authenticated steer"',
-      }),
+      await screen.findByRole("button", { name: 'Steer now with "Authenticated steer"' }),
     );
 
     await waitFor(() => expect(seenAuthorization).toHaveLength(3));
-    expect(seenAuthorization).toEqual([
-      "Bearer app-token",
-      "Bearer app-token",
-      "Bearer caller-token",
-    ]);
+    expect(seenAuthorization).toEqual(["Bearer app-token", "Bearer app-token", "Bearer caller-token"]);
     expect(respondToAuthenticationChallenge).toHaveBeenCalledOnce();
-    const callerRetry = fetchMock.mock.calls.find(
-      ([, init]) =>
-        init?.method === "POST" &&
-        new Headers(init.headers).get("authorization") === "Bearer caller-token",
-    );
-    expect(JSON.parse(String(callerRetry?.[1]?.body))).toMatchObject({
+    expect(postBodies(fetchMock)[2]).toMatchObject({
       message: "Authenticated steer",
       turnPolicy: "queue",
     });
@@ -2661,61 +1848,30 @@ describe("ChatThread with Eve and AI Elements", () => {
   });
 
   it("sends queued messages in FIFO order after each turn settles", async () => {
-    let firstStreamController!: ReadableStreamDefaultController<Uint8Array>;
-    let streamNumber = 0;
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const url = String(input);
-        if (url.includes("/pending-input")) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json(
-            { sessionId: "ses_1", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_1" } },
-          );
-        }
-        streamNumber += 1;
-        if (streamNumber === 1) {
-          const body = new ReadableStream<Uint8Array>({
-            start(controller) {
-              firstStreamController = controller;
-              for (const event of [
-                {
-                  type: "message.received",
-                  data: { message: "First", sequence: 1, turnId: "turn_1" },
-                },
-                { type: "turn.started", data: { sequence: 2, turnId: "turn_1" } },
-              ]) {
-                controller.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-              }
-            },
-          });
-          return new Response(body, {
-            headers: NDJSON_HEADERS,
-          });
-        }
-
-        const queuedMessage = streamNumber === 2 ? "Second" : "Third";
-        const turnId = `turn_${streamNumber}`;
-        return ndjson([
-          {
-            type: "message.received",
-            data: { message: queuedMessage, sequence: streamNumber * 10, turnId },
-          },
-          { type: "turn.started", data: { sequence: streamNumber * 10 + 1, turnId } },
-          { type: "turn.completed", data: { sequence: streamNumber * 10 + 2, turnId } },
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
-      },
-    );
+    const live = liveSession([sessionStarted(), userMessage("First"), modelStarted()]);
+    let posts = 0;
+    const fetchMock = turnFetch((_input, init) => {
+      posts += 1;
+      if (posts > 1) {
+        const n = posts;
+        const { message } = JSON.parse(String(init.body)) as { message: string };
+        setTimeout(
+          () =>
+            live.append(
+              completedTurn(message, `Reply ${n}.`, {
+                turnId: `turn_${n}`,
+                deliveryId: `delivery_${n}`,
+                runId: `run_${n}`,
+              }),
+            ),
+          0,
+        );
+      }
+      return accepted("ses_1", `delivery_${posts}`);
+    }, live.read);
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ id: "chat_queue_fifo" })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
+    render(<Thread chat={chat({ id: "chat_queue_fifo", sessionState: null })} events={[]} />);
 
     fireEvent.change(screen.getByLabelText("Message"), { target: { value: "First" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
@@ -2724,224 +1880,244 @@ describe("ChatThread with Eve and AI Elements", () => {
       fireEvent.change(screen.getByLabelText("Message"), { target: { value } });
       fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
     }
-    expect(await screen.findByRole("list", { name: "Queued messages" })).toHaveTextContent(
-      "Second",
-    );
-    expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent(
-      "Third",
-    );
+    expect(await screen.findByRole("list", { name: "Queued messages" })).toHaveTextContent("Second");
+    expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent("Third");
 
-    for (const event of [
-      { type: "turn.completed", data: { sequence: 3, turnId: "turn_1" } },
-      { type: "session.waiting", data: { wait: "next-user-message" } },
-    ]) {
-      firstStreamController.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-    }
-    firstStreamController.close();
+    live.append([turnSettled("completed")]);
 
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    await waitFor(() => expect(turnCalls()).toHaveLength(3));
-    expect(
-      turnCalls().map((call) => JSON.parse(String(call[1]?.body))),
-    ).toMatchObject([
-      { message: "First", turnPolicy: "queue" },
+    await waitFor(() => expect(posts).toBe(3));
+    // The first message creates the session, which has nothing to queue behind.
+    expect(postBodies(fetchMock)).toMatchObject([
+      { message: "First" },
       { message: "Second", turnPolicy: "queue" },
       { message: "Third", turnPolicy: "queue" },
     ]);
+    await waitFor(() =>
+      expect(screen.queryByRole("list", { name: "Queued messages" })).not.toBeInTheDocument(),
+    );
+    live.end();
   });
 
   it("starts draining the queue as part of turn settlement", async () => {
-    let firstStreamController!: ReadableStreamDefaultController<Uint8Array>;
-    let streamNumber = 0;
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const url = String(input);
-        if (url.includes("/pending-input")) return pendingInputResponse();
-        if (init?.method === "POST") {
-          return Response.json(
-            { sessionId: "ses_1", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_1" } },
-          );
-        }
-        streamNumber += 1;
-        if (streamNumber === 1) {
-          const body = new ReadableStream<Uint8Array>({
-            start(controller) {
-              firstStreamController = controller;
-              for (const event of [
-                {
-                  type: "message.received",
-                  data: { message: "First", sequence: 1, turnId: "turn_1" },
-                },
-                { type: "turn.started", data: { sequence: 2, turnId: "turn_1" } },
-              ]) {
-                controller.enqueue(
-                  new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`),
-                );
-              }
-            },
-          });
-          return new Response(body, {
-            headers: NDJSON_HEADERS,
-          });
-        }
-        return ndjson([
-          {
-            type: "message.received",
-            data: { message: "Second", sequence: 10, turnId: "turn_2" },
-          },
-          { type: "turn.started", data: { sequence: 11, turnId: "turn_2" } },
-          { type: "turn.completed", data: { sequence: 12, turnId: "turn_2" } },
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
-      },
-    );
+    const live = liveSession([sessionStarted(), userMessage("First"), modelStarted()]);
+    const fetchMock = turnFetch(() => accepted(), live.read);
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ id: "chat_queue_settlement" })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
-
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "First" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-    await screen.findByRole("button", { name: "Stop generating" });
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Second" },
-    });
-    fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
-    await screen.findByRole("list", { name: "Queued messages" });
-
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    vi.useFakeTimers();
-    try {
-      await act(async () => {
-        for (const event of [
-          { type: "turn.completed", data: { sequence: 3, turnId: "turn_1" } },
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]) {
-          firstStreamController.enqueue(
-            new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`),
-          );
-        }
-        firstStreamController.close();
-        await Promise.resolve();
-        await Promise.resolve();
-      });
-
-      expect(turnCalls()).toHaveLength(2);
-      expect(JSON.parse(String(turnCalls()[1]?.[1]?.body))).toMatchObject({
-        message: "Second",
-        turnPolicy: "queue",
-      });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps a failed queued message available for retry", async () => {
-    let firstStreamController!: ReadableStreamDefaultController<Uint8Array>;
-    let postNumber = 0;
-    let streamNumber = 0;
-    const fetchMock = vi.fn(
-      async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-        const url = String(input);
-        if (url.includes("/pending-input")) return pendingInputResponse();
-        if (init?.method === "POST") {
-          postNumber += 1;
-          if (postNumber === 2) {
-            return Response.json(
-              { error: "Eve is temporarily unavailable" },
-              { status: 502 },
-            );
-          }
-          return Response.json(
-            { sessionId: "ses_1", deliveryId: "delivery_test" },
-            { headers: { "x-eve-session-id": "ses_1" } },
-          );
-        }
-        streamNumber += 1;
-        if (streamNumber === 1) {
-          const body = new ReadableStream<Uint8Array>({
-            start(controller) {
-              firstStreamController = controller;
-              for (const event of [
-                {
-                  type: "message.received",
-                  data: { message: "First", sequence: 1, turnId: "turn_1" },
-                },
-                { type: "turn.started", data: { sequence: 2, turnId: "turn_1" } },
-              ]) {
-                controller.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-              }
-            },
-          });
-          return new Response(body, {
-            headers: NDJSON_HEADERS,
-          });
-        }
-        return ndjson([
-          {
-            type: "message.received",
-            data: { message: "Retry me", sequence: 10, turnId: "turn_2" },
-          },
-          { type: "turn.started", data: { sequence: 11, turnId: "turn_2" } },
-          { type: "turn.completed", data: { sequence: 12, turnId: "turn_2" } },
-          { type: "session.waiting", data: { wait: "next-user-message" } },
-        ]);
-      },
-    );
-    vi.stubGlobal("fetch", fetchMock);
-
-    render(
-      <ChatThread
-        chat={chat({ id: "chat_queue_retry" })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
-      />,
-    );
+    render(<Thread chat={chat({ id: "chat_queue_settlement", sessionState: null })} events={[]} />);
 
     fireEvent.change(screen.getByLabelText("Message"), { target: { value: "First" } });
     fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     await screen.findByRole("button", { name: "Stop generating" });
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Retry me" },
-    });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Second" } });
+    fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
+    await screen.findByRole("list", { name: "Queued messages" });
+
+    // No timer runs: the drain cannot wait on the deferred idle effect.
+    vi.useFakeTimers();
+    try {
+      await act(async () => {
+        live.append([turnSettled("completed")]);
+        for (let tick = 0; tick < 5; tick += 1) await Promise.resolve();
+      });
+
+      expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(2);
+      expect(postBodies(fetchMock)[1]).toMatchObject({ message: "Second", turnPolicy: "queue" });
+    } finally {
+      vi.useRealTimers();
+      live.end();
+    }
+  });
+
+  it("keeps a failed queued message available for retry", async () => {
+    const live = liveSession([sessionStarted(), userMessage("First"), modelStarted()]);
+    let posts = 0;
+    const fetchMock = turnFetch(() => {
+      posts += 1;
+      if (posts === 2) {
+        return Response.json({ error: "Eve is temporarily unavailable" }, { status: 502 });
+      }
+      if (posts === 3) {
+        setTimeout(
+          () =>
+            live.append(
+              completedTurn("Retry me", "Retried.", {
+                turnId: "turn_2",
+                deliveryId: "delivery_2",
+                runId: "run_2",
+              }),
+            ),
+          0,
+        );
+        return accepted("ses_1", "delivery_2");
+      }
+      return accepted();
+    }, live.read);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<Thread chat={chat({ id: "chat_queue_retry", sessionState: null })} events={[]} />);
+
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByRole("button", { name: "Stop generating" });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Retry me" } });
     fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
 
-    for (const event of [
-      { type: "turn.completed", data: { sequence: 3, turnId: "turn_1" } },
-      { type: "session.waiting", data: { wait: "next-user-message" } },
-    ]) {
-      firstStreamController.enqueue(new TextEncoder().encode(`${JSON.stringify(wireEvent(event))}\n`));
-    }
-    firstStreamController.close();
+    live.append([turnSettled("completed")]);
 
-    const retry = await screen.findByRole("button", {
-      name: 'Retry queued message "Retry me"',
-    });
-    expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent(
-      "Retry me",
-    );
+    const retry = await screen.findByRole("button", { name: 'Retry queued message "Retry me"' });
+    expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent("Retry me");
 
     fireEvent.click(retry);
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    await waitFor(() => expect(turnCalls()).toHaveLength(3));
-    expect(JSON.parse(String(turnCalls()[2]?.[1]?.body))).toMatchObject({
-      message: "Retry me",
-      turnPolicy: "queue",
-    });
+    await waitFor(() => expect(posts).toBe(3));
+    expect(postBodies(fetchMock)[2]).toMatchObject({ message: "Retry me", turnPolicy: "queue" });
     await waitFor(() =>
       expect(screen.queryByRole("list", { name: "Queued messages" })).not.toBeInTheDocument(),
     );
+    live.end();
+  });
+
+  it("offers a retry for a queued message whose delivery Eve refused", async () => {
+    const live = liveSession([sessionStarted(), userMessage("First"), modelStarted()]);
+    let posts = 0;
+    const fetchMock = turnFetch(() => {
+      posts += 1;
+      return accepted("ses_1", `delivery_${posts}`);
+    }, live.read);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<Thread chat={chat({ id: "chat_queue_refused", sessionState: null })} events={[]} />);
+
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByRole("button", { name: "Stop generating" });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Retry me" } });
+    fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
+    fireEvent.click(await screen.findByRole("button", { name: 'Steer now with "Retry me"' }));
+    await waitFor(() => expect(posts).toBe(2));
+
+    live.append([
+      commit({
+        type: "delivery.settled",
+        data: { deliveryId: "delivery_2", outcome: "refused", reason: "The turn limit was reached." },
+      }),
+    ]);
+
+    expect(
+      await screen.findByRole("button", { name: 'Retry queued message "Retry me"' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("The turn limit was reached.");
+    live.end();
+  });
+
+  it("fails a queued message Eve refused before its send returned", async () => {
+    const live = liveSession([sessionStarted(), userMessage("First"), modelStarted()]);
+    let posts = 0;
+    const fetchMock = turnFetch(async () => {
+      posts += 1;
+      if (posts === 2) {
+        live.append([
+          commit({
+            type: "delivery.settled",
+            data: { deliveryId: "delivery_2", outcome: "refused", reason: "The queue is full." },
+          }),
+        ]);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      return accepted("ses_1", `delivery_${posts}`);
+    }, live.read);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<Thread chat={chat({ id: "chat_queue_early_refusal", sessionState: null })} events={[]} />);
+
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByRole("button", { name: "Stop generating" });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Too soon" } });
+    fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
+    fireEvent.click(await screen.findByRole("button", { name: 'Steer now with "Too soon"' }));
+
+    expect(
+      await screen.findByRole("button", { name: 'Retry queued message "Too soon"' }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("The queue is full.");
+    live.end();
+  });
+
+  it("keeps an accepted queued message when the running turn fails", async () => {
+    const live = liveSession([sessionStarted(), userMessage("First"), modelStarted()]);
+    let posts = 0;
+    const fetchMock = turnFetch(() => {
+      posts += 1;
+      return accepted("ses_1", `delivery_${posts}`);
+    }, live.read);
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<Thread chat={chat({ id: "chat_queue_turn_fails", sessionState: null })} events={[]} />);
+
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByRole("button", { name: "Stop generating" });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Next step" } });
+    fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
+    fireEvent.click(await screen.findByRole("button", { name: 'Steer now with "Next step"' }));
+    await waitFor(() => expect(posts).toBe(2));
+
+    live.append([
+      turnSettled("failed", { error: { code: "MODEL_ERROR", message: "The model failed." } }),
+    ]);
+    await screen.findByText(/The model failed/);
+    expect(
+      screen.queryByRole("button", { name: 'Retry queued message "Next step"' }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent("Next step");
+
+    live.append([userMessage("Next step", { turnId: "turn_2", deliveryId: "delivery_2" })]);
+    await waitFor(() =>
+      expect(screen.queryByRole("list", { name: "Queued messages" })).not.toBeInTheDocument(),
+    );
+    live.end();
+  });
+
+  it("asks before resending a queued message whose send had no receipt when the page closed", async () => {
+    const live = liveSession([sessionStarted(), userMessage("First"), modelStarted()]);
+    let posts = 0;
+    const fetchMock = turnFetch(() => {
+      posts += 1;
+      return posts === 1 ? accepted() : new Promise<Response>(() => undefined);
+    }, live.read);
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { unmount } = render(
+      <Thread chat={chat({ id: "chat_queue_no_receipt", sessionState: null })} events={[]} />,
+    );
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "First" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await screen.findByRole("button", { name: "Stop generating" });
+    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "In flight" } });
+    fireEvent.submit(screen.getByLabelText("Message").closest("form")!);
+    fireEvent.click(await screen.findByRole("button", { name: 'Steer now with "In flight"' }));
+    await waitFor(() => expect(posts).toBe(2));
+
+    await waitFor(() =>
+      expect(
+        JSON.parse(window.sessionStorage.getItem("dawn:queued-turns:chat_queue_no_receipt") ?? "[]"),
+      ).toMatchObject([{ status: "failed", message: { text: "In flight" } }]),
+    );
+    unmount();
+    live.end();
+
+    const session = stored([sessionStarted(), ...completedTurn("First", "Done")]);
+    render(
+      <Thread
+        chat={chat({ id: "chat_queue_no_receipt", sessionState: session.sessionState })}
+        events={session.events}
+      />,
+    );
+    await composerReady();
+    expect(
+      screen.getByRole("button", { name: 'Retry queued message "In flight"' }),
+    ).toBeInTheDocument();
+    expect(posts).toBe(2);
   });
 
   it("restores an unsent queued message from this chat's session storage", async () => {
@@ -2955,421 +2131,109 @@ describe("ChatThread with Eve and AI Elements", () => {
         },
       ]),
     );
-    const fetchMock = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-        status: 200,
-        headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-      }),
-    );
+    const fetchMock = turnFetch(() => accepted());
     vi.stubGlobal("fetch", fetchMock);
+    const session = stored([sessionStarted(), ...completedTurn("Hi", "Hello")]);
 
     render(
-      <ChatThread
-        chat={chat({ id: "chat_queue_restore" })}
-        events={[]}
-        pendingInput={EMPTY_PENDING}
+      <Thread
+        chat={chat({ id: "chat_queue_restore", sessionState: session.sessionState })}
+        events={session.events}
       />,
     );
 
-    const turnCalls = () =>
-      fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    await waitFor(() => expect(turnCalls()).toHaveLength(1));
-    expect(JSON.parse(String(turnCalls()[0]?.[1]?.body))).toMatchObject({
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    expect(postBodies(fetchMock)[0]).toMatchObject({
       message: "Remember this after remount",
       turnPolicy: "queue",
     });
   });
 
-  it("reconciles open batches when a turn boundary arrives from another actor", async () => {
-    const events = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_metric",
-              kind: "question",
-              prompt: "Which paid-user metric?",
-              display: "select",
-              options: [{ id: "subscription", label: "Subscribers" }],
-              action: {
-                kind: "tool-call",
-                callId: "call_metric",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ]);
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (isPendingInputCall([input])) {
-        // The other actor settled the batch; the ledger no longer holds it.
-        return pendingInputResponse();
-      }
-      if (init?.method === "POST") {
-        return new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 200,
-          headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-        });
-      }
-      return ndjson([
-        { type: "turn.started", data: { sequence: 3, turnId: "turn_2" } },
-        { type: "session.waiting", data: { wait: "next-user-message" } },
-      ]);
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={events}
-        pendingInput={pendingBatches({
-          requests: [{ requestId: "call_metric", kind: "question" }],
-        })}
-      />,
-    );
-
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Just answer generally" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-
-    await waitFor(() =>
-      expect(fetchMock.mock.calls.some((call) => isPendingInputCall(call))).toBe(true),
-    );
-    await waitFor(() =>
-      expect(screen.queryByRole("button", { name: "Subscribers" })).not.toBeInTheDocument(),
-    );
-  });
-
-  it("applies input.resolved while the current stream remains parked", async () => {
-    const events = stampEvents([
-      {
-        type: "session.started",
-        data: { runtime: { agentId: "agt_1", eveVersion: "0.49.3" } },
-      },
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      {
-        type: "step.started",
-        data: {
-          modelId: "fake/model",
-          sequence: 1,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_metric",
-              kind: "question",
-              prompt: "Which paid-user metric?",
-              display: "select",
-              options: [{ id: "subscription", label: "Subscribers" }],
-              action: {
-                kind: "tool-call",
-                callId: "call_metric",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ]);
-    const encoder = new TextEncoder();
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (isPendingInputCall([input])) {
-        return pendingInputResponse();
-      }
-      if (init?.method === "POST") {
-        return new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 202,
-          headers: {
-            "content-type": "application/json",
-            "x-eve-session-id": "ses_1",
-          },
-        });
-      }
-      return new Response(
-        new ReadableStream<Uint8Array>({
-          start(controller) {
-            controller.enqueue(
-              encoder.encode(
-                `${JSON.stringify({
-                  meta: { deliveryIds: ["delivery_test"] },
-                  type: "input.resolved",
-                  data: {
-                    resolutions: [
-                      {
-                        kind: "question",
-                        outcome: "answered",
-                        requestId: "call_metric",
-                        response: {
-                          requestId: "call_metric",
-                          optionId: "subscription",
-                        },
-                      },
-                    ],
-                    sequence: 3,
-                    stepIndex: 0,
-                    turnId: "turn_1",
-                  },
-                })}\n`,
-              ),
-            );
-          },
-        }),
-        { headers: NDJSON_HEADERS },
-      );
-    });
-    vi.stubGlobal("fetch", fetchMock);
-
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 5 } })}
-        events={events}
-        pendingInput={pendingBatches({
-          requests: [{ requestId: "call_metric", kind: "question" }],
-        })}
-      />,
-    );
-
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Continue with the selected metric" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-
-    expect(await screen.findByText("Responded: Subscribers")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Subscribers" })).not.toBeInTheDocument();
-  });
-
-  it("ignores a stale ledger response that raced a newer live batch", async () => {
-    const events = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "call_a",
-              kind: "question",
-              prompt: "Old question?",
-              display: "select",
-              options: [{ id: "old", label: "Old option" }],
-              action: {
-                kind: "tool-call",
-                callId: "call_a",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
-    ]);
-    const currentState = pendingBatches(
-      { requests: [{ requestId: "call_a", kind: "question" }] },
-      { requests: [{ requestId: "call_b", kind: "question" }] },
-    );
-    let resolveStale!: (response: Response) => void;
-    const staleResponse = new Promise<Response>((resolve) => {
-      resolveStale = resolve;
-    });
-    let ledgerReads = 0;
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (isPendingInputCall([input])) {
-        ledgerReads += 1;
-        // The first read races the stream: it was captured before batch B
-        // existed and resolves last.
-        return ledgerReads === 1 ? staleResponse : pendingInputResponse(currentState);
-      }
-      if (init?.method === "POST") {
-        return new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 200,
-          headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-        });
-      }
-      return ndjson([
-        { type: "turn.started", data: { sequence: 3, turnId: "turn_2" } },
+  it("waits for a restored message Eve already accepted instead of sending it again", async () => {
+    window.sessionStorage.setItem(
+      "dawn:queued-turns:chat_queue_accepted",
+      JSON.stringify([
         {
-          type: "input.requested",
-          data: {
-            requests: [
-              {
-                requestId: "call_b",
-                kind: "question",
-                prompt: "New question?",
-                display: "select",
-                options: [{ id: "fresh", label: "Fresh option" }],
-                action: {
-                  kind: "tool-call",
-                  callId: "call_b",
-                  toolName: "ask_question",
-                  input: {},
-                },
-              },
-            ],
-            sequence: 4,
-            stepIndex: 0,
-            turnId: "turn_2",
-          },
+          id: "queued_accepted",
+          message: { files: [], text: "Already with Eve" },
+          status: "sending",
+          delivery: { sessionId: "ses_1", deliveryId: "delivery_2" },
         },
-        { type: "session.waiting", data: { wait: "next-user-message" } },
-      ]);
-    });
+        {
+          id: "queued_next",
+          message: { files: [], text: "Send after it" },
+          status: "queued",
+        },
+      ]),
+    );
+    const live = liveSession([sessionStarted(), ...completedTurn("Hi", "Hello")]);
+    const fetchMock = turnFetch(() => accepted("ses_1", "delivery_3"), live.read);
     vi.stubGlobal("fetch", fetchMock);
+    const session = stored([sessionStarted(), ...completedTurn("Hi", "Hello")]);
 
     render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={events}
-        pendingInput={pendingBatches({
-          requests: [{ requestId: "call_a", kind: "question" }],
-        })}
+      <Thread
+        chat={chat({ id: "chat_queue_accepted", sessionState: session.sessionState })}
+        events={session.events}
       />,
     );
-
-    fireEvent.change(screen.getByLabelText("Message"), {
-      target: { value: "Also consider this" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-
-    await waitFor(() => expect(ledgerReads).toBeGreaterThanOrEqual(2));
-    expect(await screen.findByRole("button", { name: "Fresh option" })).toBeEnabled();
-
-    resolveStale(pendingInputResponse(EMPTY_PENDING));
-
-    // The stale read was captured before batch B opened; applying it would
-    // erase a park Eve still holds.
-    await waitFor(() =>
-      expect(fetchMock.mock.calls.filter((call) => isPendingInputCall(call)).length)
-        .toBeGreaterThanOrEqual(2),
+    await composerReady();
+    expect(screen.getByRole("list", { name: "Queued messages" })).toHaveTextContent(
+      "Already with Eve",
     );
-    expect(screen.getByRole("button", { name: "Fresh option" })).toBeEnabled();
+    expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(0);
+
+    live.append(
+      completedTurn("Already with Eve", "Got it.", {
+        turnId: "turn_2",
+        deliveryId: "delivery_2",
+        runId: "run_2",
+      }),
+    );
+
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    expect(postBodies(fetchMock)[0]).toMatchObject({ message: "Send after it" });
+    live.end();
   });
 
   it("commits first-time freeform text on blur so the batch can complete", async () => {
-    const events = stampEvents([
-      { type: "turn.started", data: { sequence: 1, turnId: "turn_1" } },
-      { type: "step.started", data: { modelId: "fake/model", sequence: 1, stepIndex: 0, turnId: "turn_1" } },
-      {
-        type: "input.requested",
-        data: {
-          requests: [
-            {
-              requestId: "q_text",
-              kind: "question",
-              prompt: "Anything to add?",
-              display: "text",
-              allowFreeform: true,
-              action: {
-                kind: "tool-call",
-                callId: "q_text",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-            {
-              requestId: "q_opt",
-              kind: "question",
-              prompt: "Proceed?",
-              display: "select",
-              options: [{ id: "go", label: "Go ahead" }],
-              action: {
-                kind: "tool-call",
-                callId: "q_opt",
-                toolName: "ask_question",
-                input: {},
-              },
-            },
-          ],
-          sequence: 2,
-          stepIndex: 0,
-          turnId: "turn_1",
-        },
-      },
-      {
-        type: "session.waiting",
-        data: { wait: "next-user-message", continuationToken: "ses_1" },
-      },
+    const session = stored([
+      sessionStarted(),
+      userMessage("Check in"),
+      modelStarted(),
+      toolCallsDone(),
+      questionOpened({
+        interactionId: "q_text",
+        prompt: "Anything to add?",
+        display: "text",
+        allowFreeform: true,
+      }),
+      questionOpened({
+        interactionId: "q_opt",
+        prompt: "Proceed?",
+        options: [{ id: "go", label: "Go ahead" }],
+      }),
+      turnPaused(["q_text", "q_opt"]),
     ]);
-    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-      if (isPendingInputCall([input])) {
-        return pendingInputResponse();
-      }
-      if (init?.method === "POST") {
-        return new Response(JSON.stringify({ sessionId: "ses_1", deliveryId: "delivery_test" }), {
-          status: 200,
-          headers: { "content-type": "application/json", "x-eve-session-id": "ses_1" },
-        });
-      }
-      return ndjson([{ type: "session.waiting", data: { wait: "next-user-message" } }]);
-    });
+    const fetchMock = turnFetch(
+      () => accepted(),
+      liveSession().read,
+    );
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <ChatThread
-        chat={chat({ sessionState: { sessionId: "ses_1", streamIndex: 4 } })}
-        events={events}
-        pendingInput={pendingBatches({
-          requests: [
-            { requestId: "q_text", kind: "question" },
-            { requestId: "q_opt", kind: "question" },
-          ],
-        })}
-      />,
-    );
+    render(<Thread chat={chat({ sessionState: session.sessionState })} events={session.events} />);
+    await composerReady();
 
     // Fill the text card and move straight to the next one — no Enter.
-    fireEvent.change(screen.getByLabelText("Response"), {
-      target: { value: "All good" },
-    });
+    fireEvent.change(screen.getByLabelText("Response"), { target: { value: "All good" } });
     fireEvent.blur(screen.getByLabelText("Response"));
     fireEvent.click(screen.getByRole("button", { name: "Go ahead" }));
 
-    await waitFor(() =>
-      expect(
-        fetchMock.mock.calls.some(
-          (call) => !isPendingInputCall(call) && call[1]?.method === "POST",
-        ),
-      ).toBe(true),
-    );
-    const post = fetchMock.mock.calls.find(
-      (call) => !isPendingInputCall(call) && call[1]?.method === "POST",
-    );
-    expect(JSON.parse(String(post?.[1]?.body))).toEqual({
-      inputResponses: [
-        { requestId: "q_text", text: "All good" },
-        { requestId: "q_opt", optionId: "go" },
+    await waitFor(() => expect(fetchMock.mock.calls.filter(isPostCall)).toHaveLength(1));
+    expect(postBodies(fetchMock)[0]).toMatchObject({
+      answers: [
+        { interactionId: "q_text", text: "All good" },
+        { interactionId: "q_opt", optionId: "go" },
       ],
     });
   });
